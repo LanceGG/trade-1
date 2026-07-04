@@ -1,0 +1,240 @@
+# 克隆自聚宽文章：https://www.joinquant.com/post/75377
+# 标题：稳定 十年策略年化收益 33.08%
+# 作者：nimg
+
+# 波动率目标仓位缩放——按目标波动÷实现波动缩放仓位，上限定满仓，不加杠杆
+# 滑点千2已在原版中，确认保留。
+
+import numpy as np
+import pandas as pd
+import math
+
+# ETF名称映射（用于日志显示）
+ETF_NAMES = {
+    '518880.XSHG': '黄金ETF',
+    '513100.XSHG': '纳指100',
+    '159915.XSHE': '创业板100',
+    '510180.XSHG': '上证180',
+    '501018.XSHG': '南方原油',
+}
+
+# 初始化函数
+def initialize(context):
+    set_benchmark('513100.XSHG')
+    set_option('use_real_price', True)
+    set_option("avoid_future_data", True)
+    set_slippage(FixedSlippage(0.002))
+    set_order_cost(OrderCost(open_tax=0, close_tax=0, open_commission=0.0002,
+                   close_commission=0.0002, close_today_commission=0,
+                   min_commission=5), type='fund')
+    log.set_level('system', 'error')
+    g.etf_pool = [
+        '518880.XSHG',
+        '513100.XSHG',
+        '159915.XSHE',
+        '510180.XSHG',
+        '501018.XSHG',
+    ]
+    g.m_days = 25
+    g.target_vol = 0.20
+    run_daily(calc_momentum, '11:00')
+    run_daily(sell_etfs, '11:10')
+    run_daily(buy_etfs, '11:11')
+
+
+def calc_realized_vol(etf, lookback_days):
+    """计算年化实现波动率——用于波动率目标仓位缩放"""
+    df = attribute_history(etf, lookback_days, '1d', ['close'])
+    if len(df) < 2:
+        return 0.25
+    returns = df['close'].pct_change().dropna()
+    if len(returns) < 2:
+        return 0.25
+    daily_vol = returns.std()
+    return daily_vol * math.sqrt(252)
+
+
+def get_rank(etf_pool):
+    """基于年化收益和判定系数打分的动量因子轮动"""
+    score_list = []
+    for etf in etf_pool:
+        df = attribute_history(etf, g.m_days, '1d', ['close'])
+        if len(df) < 2:
+            score_list.append(-np.inf)   # 数据不足，排最后
+            continue
+        y = np.log(df['close'])
+        x = np.arange(len(y))
+        slope, intercept = np.polyfit(x, y, 1)
+        annualized_returns = math.pow(math.exp(slope), 250) - 1
+        r_squared = 1 - (sum((y - (slope * x + intercept))**2) /
+                         ((len(y) - 1) * np.var(y, ddof=1)))
+        score = annualized_returns * r_squared
+
+        # 反转：减去200日动量/6
+        df2 = attribute_history(etf, g.m_days * 8, '1d', ['close'])
+        if len(df2) >= 2:
+            y2 = np.log(df2['close'])
+            x2 = np.arange(len(y2))
+            slope2, intercept2 = np.polyfit(x2, y2, 1)
+            annualized_returns2 = math.pow(math.exp(slope2), 250) - 1
+            r_squared2 = 1 - (sum((y2 - (slope2 * x2 + intercept2))**2) /
+                              ((len(y2) - 1) * np.var(y2, ddof=1)))
+            score = score - annualized_returns2 * r_squared2 / 6
+        score_list.append(score)
+
+    df = pd.DataFrame(index=etf_pool, data={'score': score_list})
+    df = df.sort_values(by='score', ascending=False)
+    return df
+
+
+def countBeta(etf):
+    """
+    计算RSRS布林带下轨：过去250天滚动20日beta的均值 - 2倍标准差
+    返回默认值0（当数据不足或全为NaN时）
+    """
+    etf_data = attribute_history(etf, 250, '1d', fields=['high', 'low'])
+    if len(etf_data) < 21:
+        return 0.0
+
+    beta_list = []
+    for i in range(0, len(etf_data) - 21):
+        window = etf_data.iloc[i:i+20, :]
+        clean = window.dropna()
+        if len(clean) < 2:
+            continue
+        beta = np.polyfit(clean['low'], clean['high'], 1)[0]
+        beta_list.append(beta)
+
+    if len(beta_list) == 0:
+        return 0.0
+    return np.mean(beta_list) - 2 * np.std(beta_list)
+
+
+def calc_momentum(context):
+    """11:00 计算动量，确定目标ETF列表"""
+    if not hasattr(g, 'target_vol'):
+        g.target_vol = 0.20
+    if not hasattr(g, 'm_days'):
+        g.m_days = 25
+    if not hasattr(g, 'etf_pool'):
+        g.etf_pool = ['518880.XSHG', '513100.XSHG', '159915.XSHE', '510180.XSHG', '501018.XSHG']
+
+    # 动量最高的一只ETF
+    target_num = 1
+    rank_df = get_rank(g.etf_pool)
+    # 若所有分数都是 -inf 或 NaN，则直接清空目标
+    if rank_df['score'].isnull().all() or np.all(np.isinf(rank_df['score'].values)):
+        target_list = []
+    else:
+        valid = rank_df[~np.isinf(rank_df['score']) & rank_df['score'].notnull()]
+        if len(valid) == 0:
+            target_list = []
+        else:
+            c = max(valid['score']) - min(valid['score'])
+            if c < 15 and c > 0.1:
+                target_list = list(valid.index[0:target_num])
+            else:
+                target_list = []
+
+    # RSRS择时：18日高低价回归斜率 > 布林带下轨
+    real_target_list = []
+    for etf in target_list:
+        hl = attribute_history(etf, 18, '1d', ['high', 'low'])
+        if len(hl) < 2:
+            continue
+        clean_hl = hl.dropna()
+        if len(clean_hl) < 2:
+            continue
+        slope = np.polyfit(clean_hl['low'], clean_hl['high'], 1)[0]
+        beta_lower = countBeta(etf)
+        if slope > beta_lower:
+            real_target_list.append(etf)
+    target_list = real_target_list
+
+    # 波动率目标仓位缩放
+    vol_scale = 1.0
+    if target_list and g.target_vol > 0:
+        target_etf = target_list[0]
+        realized_vol = calc_realized_vol(target_etf, g.m_days)
+        if realized_vol > 0:
+            vol_scale = min(g.target_vol / realized_vol, 1.0)
+            if vol_scale < 0.99:
+                log.info("波动率缩放: %s 实现波动 %.1f%% → 仓位 %.0f%%" % (
+                    ETF_NAMES.get(target_etf, target_etf), realized_vol * 100, vol_scale * 100))
+
+    g.target_list = target_list
+    g.vol_scale = vol_scale
+    g.target_num = target_num
+    log.info("11:00 动量计算完成，目标ETF: %s，波动率缩放: %.2f" % (str(target_list), vol_scale))
+
+
+def sell_etfs(context):
+    """11:10 卖出不在目标列表的持仓"""
+    if not hasattr(g, 'target_list'):
+        log.warning("target_list 未初始化，跳过卖出")
+        return
+
+    current_data = get_current_data()
+    target_list = g.target_list
+
+    hold_list = list(context.portfolio.positions)
+    for etf in hold_list:
+        if etf not in target_list:
+            pos = context.portfolio.positions[etf]
+            sell_amount = pos.total_amount
+            sell_price = current_data[etf].last_price if etf in current_data else 0
+            order_target_value(etf, 0)
+            if sell_amount > 0:
+                log.info("11:10 卖出 %s，数量: %d，价格: %.3f" % (etf, sell_amount, sell_price))
+
+
+def buy_etfs(context):
+    """11:11 买入/调仓目标ETF（使用股数下单，避免数量不足100）"""
+    if not hasattr(g, 'target_list') or not hasattr(g, 'vol_scale'):
+        log.warning("target_list 或 vol_scale 未初始化，跳过买入")
+        return
+
+    current_data = get_current_data()
+    target_list = g.target_list
+    vol_scale = g.vol_scale
+    target_num = g.target_num if hasattr(g, 'target_num') else 1
+
+    if not target_list:
+        return
+
+    total_value = context.portfolio.portfolio_value
+    adjusted_value = total_value * vol_scale / target_num
+
+    for etf in target_list:
+        # 获取当前价格（优先 last_price，若无效则尝试开盘价或昨收）
+        price = current_data[etf].last_price
+        if price is None or price <= 0:
+            price = current_data[etf].day_open
+        if price is None or price <= 0:
+            price = current_data[etf].prev_close
+        if price is None or price <= 0:
+            log.warning("无法获取 %s 的有效价格，跳过本次调仓", etf)
+            continue
+
+        # 计算目标股数（100的整数倍），若不足100股则跳过
+        target_shares = int(adjusted_value / price / 100) * 100
+        if target_shares < 100:
+            log.info("目标金额不足一手，跳过 %s 的买入（目标价值 %.2f，价格 %.3f）",
+                     etf, adjusted_value, price)
+            continue
+
+        # 当前持仓
+        pos = context.portfolio.positions[etf]
+        current_shares = pos.total_amount
+        current_value = current_shares * price
+
+        # 若偏离度 > 5% 则执行调仓（按股数）
+        if abs(current_value - adjusted_value) > adjusted_value * 0.05:
+            order_target(etf, target_shares)   # 修正：使用 order_target 调整到目标股数
+            # 记录日志
+            if current_shares == 0:
+                log.info("11:11 买入 %s，目标股数: %d，价格: %.3f", etf, target_shares, price)
+            elif target_shares > current_shares:
+                log.info("11:11 加仓 %s，增加股数: %d，价格: %.3f", etf, target_shares - current_shares, price)
+            elif target_shares < current_shares:
+                log.info("11:11 减仓 %s，减少股数: %d，价格: %.3f", etf, current_shares - target_shares, price)
