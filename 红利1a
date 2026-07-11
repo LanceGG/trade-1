@@ -1,0 +1,409 @@
+# 红利1a — 基于 红利1.py（聚宽 #61657 红利可以抄底吗）
+# 红利1a.md：过滤营收净利双增的红利股票，按净利润增速排序，打印选出来的红利股票的增长率、股息率、行业情况
+
+import pandas as pd
+import numpy as np
+from jqdata import *
+
+
+def initialize(context):
+
+    set_option("avoid_future_data", True)
+    set_option('use_real_price', True)
+    set_benchmark('000015.XSHG')
+    log.set_level('order', 'error')
+    log.set_level('history', 'error')
+    log.set_level('system', 'error')
+
+    g.sell_list = []
+    g.buy_df = pd.DataFrame()
+    g.stock_num = 8
+    g.high_limit_list = []
+    g.dividend_avg_years = 7
+    g.dividend_min_years = 5
+
+    run_daily(prepare_stock_list, '09:00')
+    run_monthly(get_stock_list, 1, '09:01')
+    run_monthly(trade, 1, '09:30')
+    run_daily(check_limit_up, '10:00')
+
+
+def prepare_stock_list(context):
+
+    g.high_limit_list = []
+    g.hold_list = list(context.portfolio.positions)
+    if len(g.hold_list) == 0:
+        return
+
+    df = get_price(
+        g.hold_list, end_date=context.previous_date, frequency='daily',
+        fields=['close', 'high_limit'], count=1, panel=False,
+        fill_paused=False, skip_paused=False,
+    ).dropna()
+    df = df[df['close'] == df['high_limit']]
+    g.high_limit_list = list(df.code)
+
+
+def get_stock_list(context):
+
+    g.buy_df = pd.DataFrame(index=[], columns=['name', 'price', 'amount', 'value'])
+    yesterday = str(context.previous_date)
+    today = context.current_dt
+
+    initial_list = get_all_securities('stock', today).index.tolist()
+    initial_list = filter_new_stock(context, initial_list)
+    initial_list = filter_kcb_stock(initial_list)
+    initial_list = filter_st_stock(initial_list)
+    initial_list = filter_paused_stock(initial_list)
+
+    dividend_df = _fetch_dividend_ratio_df(context, initial_list)
+    selected_df = _select_dual_growth_dividend_stocks(context, dividend_df)
+    print_selected_dividend_report(context, selected_df)
+
+    target_list = list(selected_df.index)[:min(g.stock_num, len(selected_df))]
+
+    g.sell_list = [s for s in g.hold_list if s not in target_list and s not in g.high_limit_list]
+    buy_list = [s for s in target_list if s not in g.hold_list]
+
+    value = context.portfolio.available_cash
+    for s in g.sell_list:
+        value += context.portfolio.positions[s].value
+
+    if buy_list:
+        value = value / len(buy_list)
+        df = get_price(
+            buy_list, end_date=yesterday, frequency='1d', count=1, fields=['close'],
+            fq='pre', panel=False, skip_paused=False, fill_paused=True,
+        ).set_index('code')
+        df['today_hl_price'] = [round(df.loc[s, 'close'] * 1.05, 2) for s in df.index]
+        g.buy_df['name'] = [get_security_info(s, yesterday).display_name for s in buy_list]
+        g.buy_df['price'] = [df.loc[s, 'today_hl_price'] for s in buy_list]
+        g.buy_df['amount'] = [
+            100 * int(1.05 * value / df.loc[s, 'today_hl_price'] / 100) for s in buy_list
+        ]
+        g.buy_df['value'] = g.buy_df['price'] * g.buy_df['amount']
+        g.buy_df.index = buy_list
+
+    print('卖出', g.sell_list)
+    print('———————————————————————————————————')
+    print('红利双增', g.buy_df)
+    print('———————————————————————————————————')
+
+
+def _select_dual_growth_dividend_stocks(context, dividend_df):
+    """
+    过滤营收、净利同比均为正的红利股票，按净利润增速降序排列。
+    """
+    if dividend_df is None or dividend_df.empty:
+        return pd.DataFrame()
+
+    growth_df = _fetch_growth_fundamentals(context, list(dividend_df.index))
+    if growth_df.empty:
+        return pd.DataFrame()
+
+    df = dividend_df.join(growth_df, how='inner')
+    df = df.dropna(subset=['inc_total_revenue_year_on_year', 'inc_net_profit_year_on_year'])
+    df = df[
+        (df['inc_total_revenue_year_on_year'] > 0) &
+        (df['inc_net_profit_year_on_year'] > 0)
+    ]
+    if df.empty:
+        return df
+
+    return df.sort_values('inc_net_profit_year_on_year', ascending=False)
+
+
+def print_selected_dividend_report(context, selected_df):
+    """打印选出来的红利股票：增长率、股息率、行业情况"""
+    if selected_df is None or selected_df.empty:
+        log.info('[红利双增] 本月无符合条件的红利股票（需营收、净利同比均为正）')
+        return
+
+    stock_list = list(selected_df.index)
+    industry_map = _fetch_industry_map(context, stock_list)
+    pick_num = min(g.stock_num, len(selected_df))
+
+    log.info('=' * 100)
+    log.info('[%s] 红利双增选股报告（营收净利双增，按净利润增速排序，持仓取前 %d 只）' % (
+        context.current_dt.strftime('%Y-%m-%d'), pick_num,
+    ))
+    log.info('候选 %d 只 | 入选 %d 只' % (len(selected_df), pick_num))
+    log.info('%-8s %-10s %7s %7s %7s %7s %7s %s' % (
+        '代码', '名称', '近1年息', '分红增', '净利增', '营收增', '持仓', '行业',
+    ))
+
+    industry_stats = {}
+    for rank, (code, row) in enumerate(selected_df.iterrows(), start=1):
+        try:
+            name = get_security_info(code).display_name
+        except Exception:
+            name = code
+
+        industry = industry_map.get(code, '-')
+        if rank <= pick_num:
+            industry_stats[industry] = industry_stats.get(industry, 0) + 1
+
+        log.info('%-8s %-10s %6.2f%% %6s %6s %6s %4s %s' % (
+            code.split('.')[0],
+            name[:8],
+            row.get('dividend_ratio', 0) * 100,
+            _fmt_decimal_pct(row.get('dividend_growth', float('nan'))),
+            _fmt_report_pct(row['inc_net_profit_year_on_year']),
+            _fmt_report_pct(row['inc_total_revenue_year_on_year']),
+            '是' if rank <= pick_num else '',
+            industry,
+        ))
+
+    log.info('-' * 100)
+    log.info('入选标的行业分布（申万一级）:')
+    for industry, count in sorted(industry_stats.items(), key=lambda x: (-x[1], x[0])):
+        log.info('  %-20s %4d 只 (%.1f%%)' % (
+            industry, count, count * 100.0 / pick_num,
+        ))
+    log.info('-' * 100)
+    log.info(
+        '筛选: 有效分红(近%d年至少%d年) + 营收同比>0 + 净利同比>0 | '
+        '排序: 净利润同比增速降序 | 近1年息=最近年度股息率 | 分红增=历年每股分红CAGR' % (
+            g.dividend_avg_years, g.dividend_min_years,
+        )
+    )
+    log.info('=' * 100)
+
+
+def trade(context):
+
+    current_data = get_current_data()
+
+    for s in g.sell_list:
+        if current_data[s].last_price < current_data[s].high_limit:
+            order_target_value(s, 0)
+
+    for s in list(g.buy_df.index):
+        print('买入', [s, g.buy_df.loc[s, 'name']])
+        order(s, g.buy_df.loc[s, 'amount'], LimitOrderStyle(g.buy_df.loc[s, 'price']))
+        print('———————————————————————————————————')
+
+
+def check_limit_up(context):
+    current_data = get_current_data()
+
+    if not g.high_limit_list:
+        return
+
+    for s in g.high_limit_list:
+        if current_data[s].last_price < current_data[s].high_limit:
+            order_target_value(s, 0)
+            print(s, '涨停打开，卖出')
+            print('———————————————————————————————————')
+        else:
+            print(s, '涨停，继续持有')
+            print('———————————————————————————————————')
+
+
+def filter_paused_stock(stock_list):
+    current_data = get_current_data()
+    return [stock for stock in stock_list if not current_data[stock].paused]
+
+
+def filter_st_stock(stock_list):
+    current_data = get_current_data()
+    return [stock for stock in stock_list
+            if not current_data[stock].is_st
+            and 'ST' not in current_data[stock].name
+            and '*' not in current_data[stock].name
+            and '退' not in current_data[stock].name]
+
+
+def filter_kcb_stock(stock_list):
+    return [stock for stock in stock_list
+            if stock[0] != '4' and stock[0] != '8' and stock[0:2] != '68']
+
+
+def filter_new_stock(context, stock_list):
+    yesterday = context.previous_date
+    return [stock for stock in stock_list
+            if not yesterday - get_security_info(stock).start_date < datetime.timedelta(days=250)]
+
+
+def _query_dividend_events(context, stock_list, years):
+    if not stock_list:
+        return pd.DataFrame()
+
+    time1 = context.previous_date
+    time0 = time1 - datetime.timedelta(days=int(years * 365.25))
+    interval = 1000
+    list_len = len(stock_list)
+
+    q = query(
+        finance.STK_XR_XD.code,
+        finance.STK_XR_XD.a_registration_date,
+        finance.STK_XR_XD.bonus_amount_rmb,
+    ).filter(
+        finance.STK_XR_XD.a_registration_date >= time0,
+        finance.STK_XR_XD.a_registration_date <= time1,
+        finance.STK_XR_XD.code.in_(stock_list[:min(list_len, interval)]),
+    )
+    df = finance.run_query(q)
+
+    if list_len > interval:
+        chunks = [df]
+        for i in range(list_len // interval):
+            q = query(
+                finance.STK_XR_XD.code,
+                finance.STK_XR_XD.a_registration_date,
+                finance.STK_XR_XD.bonus_amount_rmb,
+            ).filter(
+                finance.STK_XR_XD.a_registration_date >= time0,
+                finance.STK_XR_XD.a_registration_date <= time1,
+                finance.STK_XR_XD.code.in_(
+                    stock_list[interval * (i + 1):min(list_len, interval * (i + 2))]
+                ),
+            )
+            chunks.append(finance.run_query(q))
+        df = pd.concat(chunks, ignore_index=True)
+
+    return df if df is not None else pd.DataFrame()
+
+
+def _fetch_dividend_ratio_df(context, stock_list):
+    """构建红利股票指标：近1年股息率、历年每股分红 CAGR"""
+    if not stock_list:
+        return pd.DataFrame()
+
+    time1 = context.previous_date
+    raw = _query_dividend_events(context, stock_list, g.dividend_avg_years)
+    if raw.empty:
+        return pd.DataFrame()
+
+    raw = raw.dropna(subset=['a_registration_date', 'bonus_amount_rmb'])
+    raw = raw[raw['bonus_amount_rmb'] > 0]
+    if raw.empty:
+        return pd.DataFrame()
+
+    raw['year'] = pd.to_datetime(raw['a_registration_date']).dt.year
+    annual = raw.groupby(['code', 'year'])['bonus_amount_rmb'].sum()
+
+    cap_df = get_fundamentals(
+        query(valuation.code, valuation.market_cap, valuation.capitalization).filter(
+            valuation.code.in_(stock_list),
+        ),
+        date=time1,
+    )
+    if cap_df is None or cap_df.empty:
+        return pd.DataFrame()
+
+    cap_df = cap_df.set_index('code')
+    cap_df = cap_df[(cap_df['market_cap'] > 0) & (cap_df['capitalization'] > 0)]
+
+    end_year = time1.year
+    start_year = end_year - g.dividend_avg_years + 1
+    rows = []
+
+    for code in cap_df.index:
+        try:
+            sub = annual.xs(code, level=0)
+        except KeyError:
+            continue
+
+        if isinstance(sub, pd.Series):
+            code_annual = sub.reset_index()
+            code_annual.columns = ['year', 'bonus_amount_rmb']
+        else:
+            code_annual = sub.reset_index()
+
+        code_annual = code_annual[
+            (code_annual['year'] >= start_year) & (code_annual['year'] <= end_year - 1)
+        ].sort_values('year')
+        if len(code_annual) < g.dividend_min_years:
+            continue
+
+        shares = float(cap_df.loc[code, 'capitalization']) * 10000
+        dps_list = [float(v) / shares for v in code_annual['bonus_amount_rmb']]
+        latest_year = int(code_annual['year'].max())
+        latest_bonus = float(
+            code_annual.loc[code_annual['year'] == latest_year, 'bonus_amount_rmb'].iloc[0]
+        )
+        market_cap = float(cap_df.loc[code, 'market_cap'])
+        dividend_ratio = (latest_bonus / 10000) / market_cap
+        if dividend_ratio <= 0:
+            continue
+
+        rows.append({
+            'code': code,
+            'market_cap': market_cap,
+            'capitalization': float(cap_df.loc[code, 'capitalization']),
+            'dividend_ratio': dividend_ratio,
+            'dividend_growth': _calc_dividend_growth_cagr(dps_list),
+            'avg_years': len(dps_list),
+        })
+
+    if not rows:
+        return pd.DataFrame()
+
+    return pd.DataFrame(rows).set_index('code')
+
+
+def _calc_dividend_growth_cagr(dps_list):
+    if len(dps_list) < 2:
+        return float('nan')
+    start_dps = float(dps_list[0])
+    end_dps = float(dps_list[-1])
+    if start_dps <= 0 or end_dps <= 0:
+        return float('nan')
+    n_years = len(dps_list) - 1
+    return (end_dps / start_dps) ** (1.0 / n_years) - 1.0
+
+
+def _fetch_industry_map(context, stock_list):
+    if not stock_list:
+        return {}
+
+    industry_map = {}
+    batch_size = 500
+    for i in range(0, len(stock_list), batch_size):
+        batch = stock_list[i:i + batch_size]
+        try:
+            batch_ind = get_industry(batch, date=context.previous_date)
+        except Exception:
+            batch_ind = {}
+        if not batch_ind:
+            continue
+        for code in batch:
+            info = batch_ind.get(code, {})
+            sw_l1 = info.get('sw_l1', {}) if isinstance(info, dict) else {}
+            industry_map[code] = sw_l1.get('industry_name', '-') if isinstance(sw_l1, dict) else '-'
+    return industry_map
+
+
+def _fetch_growth_fundamentals(context, stock_list):
+    if not stock_list:
+        return pd.DataFrame()
+
+    try:
+        df = get_fundamentals(
+            query(
+                valuation.code,
+                indicator.inc_total_revenue_year_on_year,
+                indicator.inc_net_profit_year_on_year,
+            ).filter(valuation.code.in_(stock_list)),
+            date=context.previous_date,
+        )
+    except Exception:
+        return pd.DataFrame()
+
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    return df.set_index('code')
+
+
+def _fmt_decimal_pct(value):
+    if value is None or (isinstance(value, float) and (pd.isna(value) or not np.isfinite(value))):
+        return '  N/A'
+    return '%5.1f%%' % (float(value) * 100)
+
+
+def _fmt_report_pct(value):
+    if value is None or (isinstance(value, float) and (pd.isna(value) or not np.isfinite(value))):
+        return '  N/A'
+    return '%5.1f%%' % float(value)
