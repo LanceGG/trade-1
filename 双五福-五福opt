@@ -1,0 +1,1742 @@
+# 双五福-五福opt
+# 由 etf双五福 拆分：五福opt 单策略独立版（100% 资金）
+# 来源：聚宽 #75948（gzh2626），opt 移植自 52opt.py
+
+import math
+import numpy as np
+import pandas as pd
+import time
+import types
+from collections import defaultdict
+from jqdata import *
+from jqfactor import *
+
+def initialize(context):
+    """初始化策略(五福opt 单策略独立版)"""
+    set_option("avoid_future_data", True)
+    set_option("use_real_price", True)
+    set_benchmark("510300.XSHG")
+    set_slippage(FixedSlippage(0.001), type="stock")
+    set_slippage(PriceRelatedSlippage(0.0001), type="fund")
+    set_order_cost(OrderCost(close_tax=0.001, open_commission=0.0003, close_commission=0.0003, min_commission=5), type="stock")
+    set_order_cost(OrderCost(open_commission=0.0001, close_commission=0.0001, min_commission=5), type="fund")
+    log.set_level("order", "error")
+
+    g.subportfolio_proportion = {'五福opt': 1.0}
+    g.if_initialize = True
+    g.initial_cash = context.portfolio.total_value
+    load_strategy_data(context)
+
+    wufopt_initialize(context)
+
+    run_daily(update_enable_amount, time='15:15')
+    run_daily(print_summary, time='15:20')
+    run_daily(rebalance_strategy_cash, "9:00")
+    g.pending_buy_dict = {}
+    run_daily(wufopt_morning_routine, time='09:31')
+    run_daily(wufopt_afternoon_routine, time='13:10')
+    run_daily(wufopt_afternoon_sell_routine, time='13:11')
+    run_daily(wufopt_afternoon_buy_routine, time='13:12')
+    run_daily(reset_daily_flags, time='15:10')
+    run_daily(check_all_pending_buys_trend, time='13:40')
+    run_daily(check_all_pending_buys_trend, time='14:10')
+    run_daily(check_all_pending_buys_trend, time='14:40')
+    run_daily(force_all_pending_buys, time='14:55')
+
+
+def init_shared_etf_pools():
+    """定义全球ETF池、中国ETF池和固定ETF池"""
+    if hasattr(g, 'fixed_etf_pool') and g.fixed_etf_pool:
+        return
+    # ==================== ETF池定义 ====================
+    # 全球/海外ETF池(含大宗商品和海外市场ETF)
+    g.global_etf_pool = [
+        # 大宗商品ETF:
+        '518880.XSHG',  # (黄金ETF)
+        '501018.XSHG',  # (南方原油)
+        '161226.XSHE',  # (国投白银LOF)
+        '159985.XSHE',  # (豆粕ETF华夏)
+        '159980.XSHE',  # (有色ETF大成)
+        # 海外ETF:
+        '513310.XSHG',  # (中韩芯片)
+        '159518.XSHE',  # (标普油气ETF嘉实)
+        '159509.XSHE',  # (纳指科技ETF景顺)
+        '513100.XSHG',  # (纳指ETF)
+        '513520.XSHG',  # (日经ETF)
+        '513500.XSHG',  # (标普500)
+        '159502.XSHE',  # (标普生物科技ETF嘉实)
+        '513400.XSHG',  # (道琼斯)
+        '513030.XSHG',  # (德国ETF)
+        '513290.XSHG',  # (纳指生物)
+        '520830.XSHG',  # (沙特ETF)
+        '159529.XSHE',  # (标普消费ETF景顺)
+    ]
+    # 中国ETF池(含港股、指数、行业ETF)
+    g.china_etf_pool = [
+        # 港股ETF:
+        '513090.XSHG',  # (香港证券)
+        '513120.XSHG',  # (HK创新药)
+        '513180.XSHG',  # (恒指科技)
+        '513330.XSHG',  # (恒生互联)
+        '513750.XSHG',  # (港股非银)
+        '159892.XSHE',  # (恒生医药ETF华夏)
+        '513190.XSHG',  # (H股金融)
+        '159605.XSHE',  # (中概互联ETF广发)
+        '513630.XSHG',  # (香港红利)
+        '159323.XSHE',  # (港股通汽车ETF华夏)
+        '510900.XSHG',  # (恒生中国)
+        '513920.XSHG',  # (央企40)
+        '513970.XSHG',  # (恒生消费)
+        # 指数ETF:
+        '511380.XSHG',  # (转债ETF)
+        '512050.XSHG',  # (A500E)
+        '510500.XSHG',  # (500ETF)
+        '159915.XSHE',  # (创业板ETF易方达)
+        '510300.XSHG',  # (300ETF)
+        '512100.XSHG',  # (1000ETF)
+        '159949.XSHE',  # (创业板50ETF华安)
+        '588080.XSHG',  # (科创板50)
+        '159967.XSHE',  # (创业板成长ETF华夏)
+        '588220.XSHG',  # (科创100F)
+        '563300.XSHG',  # (中证2000)
+        '510760.XSHG',  # (上证ETF)
+        # 行业ETF:
+        '588200.XSHG',  # (科创芯片)
+        '515880.XSHG',  # (通信ETF)
+        '159981.XSHE',  # (能源化工ETF建信)
+        '512880.XSHG',  # (证券ETF)
+        '513350.XSHG',  # (油气ETF)
+        '159326.XSHE',  # (电网设备ETF华夏)
+        '159516.XSHE',  # (半导体设备ETF国泰)
+        '159206.XSHE',  # (卫星ETF永赢)
+        '512480.XSHG',  # (半导体)
+        '159363.XSHE',  # (创业板人工智能ETF华宝)
+        '159870.XSHE',  # (化工ETF鹏华)
+        '512400.XSHG',  # (有色ETF)
+        '159755.XSHE',  # (电池ETF广发)
+        '588170.XSHG',  # (科创半导)
+        '159992.XSHE',  # (创新药ETF银华)
+        '159995.XSHE',  # (芯片ETF华夏)
+        '512890.XSHG',  # (红利低波)
+        '515220.XSHG',  # (煤炭ETF)
+        '159566.XSHE',  # (储能电池ETF易方达)
+        '159819.XSHE',  # (人工智能ETF易方达)
+        '512800.XSHG',  # (银行ETF)
+        '512690.XSHG',  # (酒ETF)
+        '515050.XSHG',  # (5GETF)
+        '562500.XSHG',  # (机器人)
+        '512170.XSHG',  # (医疗ETF)
+        '517520.XSHG',  # (黄金股)
+        '159869.XSHE',  # (游戏ETF华夏)
+        '512070.XSHG',  # (证券保险)
+        '159611.XSHE',  # (电力ETF广发)
+        '562800.XSHG',  # (稀有金属)
+        '515120.XSHG',  # (创新药)
+        '512010.XSHG',  # (医药ETF)
+        '510880.XSHG',  # (红利ETF)
+        '515790.XSHG',  # (光伏ETF)
+        '515980.XSHG',  # (人工智能)
+        '512660.XSHG',  # (军工ETF)
+        '159928.XSHE',  # (消费ETF汇添富)
+        '512710.XSHG',  # (军工龙头)
+        '560860.XSHG',  # (工业有色)
+        '515030.XSHG',  # (新汽车)
+        '159766.XSHE',  # (旅游ETF富国)
+        '159218.XSHE',  # (卫星ETF招商)
+        '159852.XSHE',  # (软件ETF嘉实)
+        '516160.XSHG',  # (新能源)
+        '516150.XSHG',  # (稀土基金)
+        '159227.XSHE',  # (航空航天ETF华夏)
+        '159583.XSHE',  # (通信ETF富国)
+        '588790.XSHG',  # (科创智能)
+        '159865.XSHE',  # (养殖ETF国泰)
+        '512980.XSHG',  # (传媒ETF)
+        '159851.XSHE',  # (金融科技ETF华宝)
+        '561360.XSHG',  # (石油ETF)
+        '561980.XSHG',  # (芯片设备)
+        '562590.XSHG',  # (半导材料)
+        '512200.XSHG',  # (地产ETF)
+        '159732.XSHE',  # (消费电子ETF华夏)
+        '159667.XSHE',  # (工业母机ETF国泰)
+        '516510.XSHG',  # (云计算)
+        '159840.XSHE',  # (锂电池ETF工银)
+        '159998.XSHE',  # (计算机ETF天弘)
+        '159825.XSHE',  # (农业ETF富国)
+        '512670.XSHG',  # (国防ETF)
+        '159883.XSHE',  # (医疗器械ETF永赢)
+        '515210.XSHG',  # (钢铁ETF)
+        '515400.XSHG',  # (大数据)
+        '159256.XSHE',  # (创业板软件ETF华夏)
+        '561330.XSHG',  # (矿业ETF)
+        '515170.XSHG',  # (食品饮料)
+        '159638.XSHE',  # (高端装备ETF嘉实)
+        '516520.XSHG',  # (智能驾驶)
+        '513360.XSHG',  # (教育ETF)
+        '516190.XSHG',  # (文娱ETF)
+    ]
+    # 固定ETF池 = 全球池 + 中国池(正常期使用)
+    g.fixed_etf_pool = g.global_etf_pool + g.china_etf_pool
+
+def calculate_momentum_score(price_series, lookback_days):
+    """计算动量得分([修正版] 100%还原 np.polyfit 权重逻辑和原版 R² 算法)"""
+    if len(price_series) < lookback_days + 1:
+        return None, None, None
+
+    recent_price_series = price_series[-(lookback_days + 1):]
+    y = np.log(recent_price_series)
+    x = np.arange(len(y))
+    weights = np.linspace(1, 2, len(y))
+
+    # [对齐逻辑1] : np.polyfit 在底层最小二乘法中, 实际生效的权重是传入参数的平方!
+    # 这里必须用 weights**2 来进行闭式回归, 才能得到和 polyfit 完全一致的 slope 和 intercept
+    W = weights ** 2
+
+    # --- 闭式求解加权一元线性回归 ---
+    W_sum = np.sum(W)
+    x_bar = np.sum(W * x) / W_sum
+    y_bar = np.sum(W * y) / W_sum
+
+    dx = x - x_bar
+    dy = y - y_bar
+
+    variance_x = np.sum(W * dx**2)
+    if variance_x == 0:
+        return 0, 0, 0
+
+    slope = np.sum(W * dx * dy) / variance_x
+    intercept = y_bar - slope * x_bar
+
+    # --------------------------------
+
+    annualized_returns = math.exp(slope * 250) - 1
+
+    # [对齐逻辑2] : 100% 还原原代码的 R² 计算算法(保留原代码使用非加权 np.mean(y) 的特性)
+    y_pred = slope * x + intercept
+    ss_res = np.sum(weights * (y - y_pred) ** 2)
+    ss_tot = np.sum(weights * (y - np.mean(y)) ** 2)
+
+    r_squared = 1 - ss_res / ss_tot if ss_tot else 0
+
+    momentum_score = annualized_returns * r_squared
+    return momentum_score, annualized_returns, r_squared
+
+def get_security_name(security):
+    """[效率优化] 安全获取证券名称, 消除隐性的高频 get_etf_current_data() 调用"""
+    try:
+        # 优先从全局 ETF 名字字典中获取 (O(1) 纯内存读取)
+        if security in g.etf_names_dict:
+            return g.etf_names_dict[security]
+        # 备用方案(如遇到字典未初始化的极端情况)
+        name = get_security_info(security).display_name
+        return name if name else security
+    except Exception as e:
+        log.error("[证券名称] 获取 {} 名称失败: {}".format(security, e))
+        return security
+
+# ==================== 辅助函数 ====================
+
+def get_price_data(security, start_date=None, end_date=None, frequency='daily', fields=None, fq='pre', count=None):
+    """聚宽版: 包装get_price, 返回带time/code列的DataFrame"""
+    data = get_price(security=security, start_date=start_date, end_date=end_date, frequency=frequency,
+                     fields=fields, fq=fq, count=count, panel=False)
+    return data
+
+
+def get_today_history(context, security_list, fields):
+    """聚宽版: 获取当日分钟数据(使用get_price)"""
+    if isinstance(fields, list):
+        field = fields[0]
+    else:
+        field = fields
+    today = context.current_dt.date()
+    data = get_price(security_list, start_date=today, end_date=context.current_dt,
+                     frequency='1m', fields=[field], panel=False, skip_paused=True)
+    if data is None or data.empty:
+        data = pd.DataFrame()
+    return data
+
+
+def get_etf_current_data(context, security):
+    """聚宽版: 使用get_current_data获取ETF当前行情"""
+    if security == []:
+        return {}
+    result = {}
+    curr_data = get_current_data()
+    for s in security:
+        cd = curr_data[s]
+        last_px = cd.last_price
+        up_px = cd.high_limit
+        down_px = cd.low_limit
+        result[s] = {
+            'last_px': last_px,
+            'up_px': up_px,
+            'down_px': down_px,
+            'trade_status': 'NO_TRADE' if cd.paused or last_px == 0 else 'TRADE',
+            'high_limit': up_px,
+            'low_limit': down_px,
+        }
+    return result
+
+
+def get_all_etfs(date):
+    """聚宽版: 获取所有ETF列表"""
+    df = get_all_securities(['etf'], date=date)
+    etf_list = df.index.tolist()
+    return etf_list
+
+
+def get_unit_net_value(etf_list, date):
+    """聚宽版: 获取ETF单位净值(简化版, 溢价率过滤默认关闭)"""
+    try:
+        # 聚宽使用 get_extras 获取基金净值
+        result = {}
+        for etf in etf_list:
+            try:
+                df = get_extras('unit_net_value', [etf], end_date=date, count=1)
+                if df is not None and not df.empty:
+                    result[etf] = df[etf].iloc[-1]
+            except Exception:
+                pass
+        return result
+    except Exception:
+        return {}
+
+
+def get_last_price(context, security):
+    """聚宽版: 使用get_current_data获取最新价格"""
+    if security == []:
+        return {}
+    curr_data = get_current_data()
+    return {s: curr_data[s].last_price for s in security}
+
+
+def update_strategy_portfolio(context):
+    all_hold_list = []
+    for sub_strategy in g.subportfolio_proportion:
+        positions = g.strategy_data.portfolio[sub_strategy].positions
+        all_hold_list.extend([position.sid for position in positions.values()])
+    all_hold_list = list(set(all_hold_list))
+    current_data = get_last_price(context, all_hold_list) if all_hold_list else {}
+    total_positions_value = 0
+    # 计算各子策略持仓市值
+    for sub_strategy in g.subportfolio_proportion:
+        positions_value = 0
+        positions = g.strategy_data.portfolio[sub_strategy].positions
+        for position in positions.values():
+            s = position.sid
+            last_price = current_data[s]
+            position.last_sale_price = last_price
+            position_value = position.amount * last_price
+            positions_value += position_value
+        g.strategy_data.portfolio[sub_strategy].positions_value = positions_value
+        total_positions_value += positions_value
+    # 更新总资产
+    g.strategy_data.total_value = g.strategy_data.cash + total_positions_value
+    save_strategy_data(context)
+
+
+def update_enable_amount(context):
+    for sub_strategy in g.subportfolio_proportion:
+        for position in g.strategy_data.portfolio[sub_strategy].positions.values():
+            position.enable_amount = position.amount
+    update_strategy_portfolio(context)
+
+
+def rebalance_strategy_cash(context):
+    """每日交易前动态平衡策略资金, 同步账户转入/转出资金变动"""
+    # 先更新策略内部持仓市值, 确保比较基准准确
+    update_strategy_portfolio(context)
+    # 真实账户总资产
+    actual_total_value = context.portfolio.total_value
+    # 策略内部记录的总资产
+    strategy_total_value = g.strategy_data.total_value
+    # 资金变动差额(转入为正, 转出为负)
+    cash_diff = actual_total_value - strategy_total_value
+    if abs(cash_diff) > 1:  # 超过1元才调整, 避免浮点误差
+        g.strategy_data.cash += cash_diff
+        log.info("检测到资金变动: {:+.2f}元, 策略现金调整为: {:.2f}元".format(cash_diff, g.strategy_data.cash))
+        update_strategy_portfolio(context)
+    else:
+        log.info("账户资金无变动, 当前策略总资产: {:.2f}元".format(strategy_total_value))
+
+
+def load_strategy_data(context):
+    """聚宽版: 内存初始化策略数据(不持久化)"""
+    strategy_data = types.SimpleNamespace()
+    strategy_data.portfolio = defaultdict(types.SimpleNamespace)
+    strategy_data.cash = g.initial_cash
+    for sub_strategy in g.subportfolio_proportion:
+        strategy_data.portfolio[sub_strategy].positions = defaultdict(types.SimpleNamespace)
+        strategy_data.portfolio[sub_strategy].positions_value = 0.0
+    strategy_data.total_value = (
+        strategy_data.cash +
+        sum(
+            strategy_data.portfolio[sub_strategy].positions_value
+            for sub_strategy in g.subportfolio_proportion
+        )
+    )
+    g.strategy_data = strategy_data
+
+
+def save_strategy_data(context):
+    """聚宽版: 内存模式, 无需持久化"""
+    pass
+
+
+def _order(context, security, amount, limit_price=None, sub_strategy=None):
+    # 根据股数对security标的进行下单
+    # 确保下单股数是100的整数倍
+    amount = int(amount / 100) * 100
+    if amount == 0:
+        return
+    if limit_price is None:
+        # 获取当前股价
+        price = get_last_price(context, security=[security])[security]
+    else:
+        # 获取限价
+        price = limit_price
+
+    # 获取当前仓位信息
+    current_position = g.strategy_data.portfolio[sub_strategy].positions.get(security)
+
+    if amount > 0:  # 买入
+        cost = price * amount
+
+        if g.strategy_data.cash >= cost:
+            # 现金足够，直接买入
+            order_id = order(security, amount=amount)
+        else:
+            # 现金不足，调整买入量为现金足够的最大值
+            amount = np.floor(g.strategy_data.cash // price / 100) * 100
+            if amount == 0:
+                return
+            cost = price * amount
+            order_id = order(security, amount=amount)
+
+        # 更新持仓记录
+        if current_position is None:
+            # 新建持仓
+            security_position = g.strategy_data.portfolio[sub_strategy].positions[security]
+            security_position.sid = security
+            security_position.last_sale_price = price
+            security_position.enable_amount = 0  # 当日买入，次日才可卖
+            security_position.amount = amount
+            security_position.cost_basis = price
+        else:
+            # 加仓，更新成本价
+            previous_amount = current_position.amount
+            current_position.cost_basis = (
+                (current_position.cost_basis * previous_amount + price * amount) /
+                (previous_amount + amount)
+            )
+            current_position.amount += amount
+            current_position.last_sale_price = price
+
+        # 扣除现金
+        g.strategy_data.cash -= cost
+
+    elif amount < 0:  # 卖出
+        if current_position is None:
+            return
+
+        # 卖出量不能超过可卖持仓
+        sell_amount = min(-amount, current_position.enable_amount)
+        if sell_amount == 0:
+            return
+
+        order_id = order(security, amount=-sell_amount)
+
+        # 更新持仓记录
+        current_position.last_sale_price = price
+        current_position.amount -= sell_amount
+        current_position.enable_amount -= sell_amount
+
+        # 卖出后现金增加
+        g.strategy_data.cash += price * sell_amount
+
+        # 如果持仓归零，删除该标的
+        if current_position.amount <= 0:
+            del g.strategy_data.portfolio[sub_strategy].positions[security]
+
+    if 'order_id' in locals():
+        return order_id
+    else:
+        return
+
+
+
+def check_all_sell_orders_done():
+    """聚宽版: 检测卖单是否完成"""
+    try:
+        open_orders = get_open_orders()
+        if not open_orders:
+            return True
+        # 聚宽: get_open_orders()返回dict, value为Order对象
+        pending_sells = [o for o in open_orders.values() if o.amount < 0]
+        return len(pending_sells) == 0
+    except Exception as e:
+        log.info(f"检测卖单状态异常: {e}, 默认返回True")
+        return True
+
+
+# ==================== 日内趋势择时函数(52日内趋势移植) ====================
+
+def check_intraday_trend(security, context):
+    """
+    判断ETF盘中短期趋势
+    基于最近N分钟分钟线收盘价的线性回归斜率(归一化处理)
+    返回True表示上涨趋势, False表示下跌趋势
+    """
+    try:
+        minute_data = get_price(
+            security,
+            end_date=context.current_dt,
+            count=g.trend_lookback_minutes,
+            frequency='1m',
+            fields=['close'],
+            skip_paused=False,
+            fq='pre'
+        )
+        if minute_data is None or minute_data.empty:
+            log.info(f"[趋势判断] {security} 无分钟数据, 默认上涨趋势")
+            return True
+
+        closes = minute_data['close'].values
+        # 过滤掉价格为0的无效数据(停牌时段)
+        closes = closes[closes > 0]
+        if len(closes) < 5:
+            log.info(f"[趋势判断] {security} 有效分钟数据不足({len(closes)}根), 默认无上涨趋势")
+            return False
+
+        # 线性回归斜率判断趋势方向
+        x = np.arange(len(closes))
+        slope = np.polyfit(x, closes, 1)[0]
+
+        # 斜率归一化: 转为每分钟涨跌幅(%), 消除价格量纲影响
+        mean_price = closes.mean()
+        slope_pct = slope / mean_price * 100 if mean_price > 0 else 0
+
+        # 归一化斜率 > 阈值 才判定为上涨趋势
+        is_uptrend = slope_pct > g.trend_slope_threshold
+        trend_desc = "上涨" if is_uptrend else "下跌"
+        log.info(f"[趋势判断] {security} 最近{len(closes)}分钟归一化斜率={slope_pct:.6f}%/min (阈值{g.trend_slope_threshold}), 判定为{trend_desc}趋势")
+        return is_uptrend
+    except Exception as e:
+        log.info(f"[趋势判断] {security} 异常: {e}, 默认上涨趋势")
+        return True
+
+
+def execute_pending_buy_with_trend(context, sub_strategy, force=False):
+    """
+    带趋势判断的买入执行函数(通用版, 用于复检)
+    force=False: 仅买入上涨趋势的ETF, 下跌趋势的保留在待买列表
+    force=True:  强制买入所有待买ETF(用于14:55)
+    """
+    pending_list = g.pending_buy_dict.get(sub_strategy, [])
+    if not pending_list:
+        return
+
+    # 过滤掉已持仓的ETF
+    current_positions = set([s for s in g.strategy_data.portfolio[sub_strategy].positions.keys()
+                             if g.strategy_data.portfolio[sub_strategy].positions[s].amount > 0])
+    pending_list = [etf for etf in pending_list if etf not in current_positions]
+
+    if not pending_list:
+        g.pending_buy_dict[sub_strategy] = []
+        return
+
+    current_time = context.current_dt.strftime('%H:%M')
+    mode_desc = "强制买入" if force else "趋势判断"
+    log.info(f"========== [{sub_strategy}] 买入操作开始({mode_desc} {current_time}) ==========")
+
+    etfs_to_buy_now = []
+    still_pending = []
+
+    for etf in pending_list:
+        etf_name = get_security_name(etf)
+        if force:
+            etfs_to_buy_now.append(etf)
+            log.info(f"⏰ [{sub_strategy}] {current_time} 强制买入 {etf} {etf_name}")
+        else:
+            is_uptrend = check_intraday_trend(etf, context)
+            if is_uptrend:
+                etfs_to_buy_now.append(etf)
+                log.info(f"📈 [{sub_strategy}] {current_time} {etf} {etf_name} 趋势上涨, 立即买入")
+            else:
+                still_pending.append(etf)
+                log.info(f"📉 [{sub_strategy}] {current_time} {etf} {etf_name} 趋势下跌, 等待下次判断")
+
+    # 动态分配资金: 本次买入 + 仍待等待 的ETF均分可用现金
+    total_count = len(etfs_to_buy_now) + len(still_pending)
+    for i, etf in enumerate(etfs_to_buy_now):
+        update_strategy_portfolio(context)
+        strategy_value = context.portfolio.total_value * g.subportfolio_proportion[sub_strategy]
+        position_value = g.strategy_data.portfolio[sub_strategy].positions_value
+        available_cash = min(g.strategy_data.cash, max(0, strategy_value - position_value))
+        min_money = g.wufopt_min_money
+        if available_cash < min_money:
+            log.info(f"[{sub_strategy}] 可用现金{available_cash:.2f}不足, 停止买入")
+            break
+
+        remaining_to_buy = total_count - i
+        target_value_for_this_etf = available_cash / remaining_to_buy
+
+        # 最后一笔可使用剩余全部现金
+        if target_value_for_this_etf < min_money and available_cash >= min_money:
+            target_value_for_this_etf = available_cash
+
+        etf_name = get_security_name(etf)
+        log.info(f"[{sub_strategy}] 为 {etf} {etf_name} 分配目标金额: {target_value_for_this_etf:.2f} 元 (剩余现金 {available_cash:.2f}, 总待买 {remaining_to_buy})")
+
+        success = wufopt_smart_order_target_value(etf, target_value_for_this_etf, context)
+
+        if success:
+            log.info(f"✅ [{sub_strategy}] {etf} 下单成功")
+        else:
+            log.info(f"❌ [{sub_strategy}] {etf} 下单失败")
+
+    g.pending_buy_dict[sub_strategy] = still_pending
+
+    if still_pending:
+        log.info(f"⏳ [{sub_strategy}] 仍待趋势确认的ETF: {still_pending}")
+    else:
+        log.info(f"✅ [{sub_strategy}] 所有待买ETF已处理完毕")
+    log.info(f"========== [{sub_strategy}] 买入操作完成({mode_desc}) ==========")
+
+
+def check_all_pending_buys_trend(context):
+    """13:40/14:10/14:40 趋势复检: 对所有五福策略的待买ETF重新判断趋势"""
+    for sub_strategy in ['五福opt']:
+        pending_list = g.pending_buy_dict.get(sub_strategy, [])
+        if not pending_list:
+            continue
+        log.info(f"▶️ [{sub_strategy}] 趋势复检...")
+        execute_pending_buy_with_trend(context, sub_strategy, force=False)
+        if g.pending_buy_dict.get(sub_strategy, []):
+            log.info(f"⏳ [{sub_strategy}] 仍在等待的ETF: {g.pending_buy_dict[sub_strategy]}")
+
+
+def force_all_pending_buys(context):
+    """14:55 强制买入所有五福策略的剩余待买ETF(无论趋势)"""
+    for sub_strategy in ['五福opt']:
+        pending_list = g.pending_buy_dict.get(sub_strategy, [])
+        if not pending_list:
+            continue
+        log.info(f"▶️ [{sub_strategy}] 14:55强制买入所有待买ETF...")
+        execute_pending_buy_with_trend(context, sub_strategy, force=True)
+        log.info(f"⏸️ [{sub_strategy}] 强制买入执行完毕")
+
+
+
+def reset_daily_flags(context):
+    """收盘后重置当日标志"""
+    g.wufopt_cache_date = None
+    g.wufopt_yesterday_close_cache = {}
+    g.pending_buy_dict = {}
+    log.info("[收盘重置] 收盘缓存重置完成")
+
+
+def print_summary(context):
+    """打印当前投资组合的总资产和持仓详情"""
+    # 先更新持仓市值, 确保数据准确
+    update_strategy_portfolio(context)
+
+    total_value = round(context.portfolio.total_value, 2)
+
+    # 收集所有持仓(遍历两个子策略)
+    all_positions = []
+    for sub_strategy in g.subportfolio_proportion:
+        positions = g.strategy_data.portfolio[sub_strategy].positions
+        for security, position in positions.items():
+            if position.amount > 0:
+                all_positions.append((sub_strategy, security, position))
+
+    if not all_positions:
+        log.info(f"🚤 当前总资产: {total_value} 休息ing")
+        return
+
+    headers = [
+        "所属策略", "证券代码", "证券名称", "持仓数量", "持仓价格",
+        "当前价格", "盈亏数额", "盈亏比例", "市值", "仓位占比"
+    ]
+
+    rows = []
+    total_market_value = 0
+    for sub_strategy, security, position in all_positions:
+        current_shares = int(position.amount)
+        current_price = round(position.last_sale_price, 3)
+        avg_cost = round(position.cost_basis, 3)
+
+        profit_ratio = (current_price - avg_cost) / avg_cost if avg_cost not in (0, None) else 0
+        profit_ratio_percent = f"{profit_ratio * 100:.2f}% {'↑' if profit_ratio > 0 else '↓'}"
+        profit_amount = round((current_price - avg_cost) * current_shares, 2)
+        market_value = round(current_shares * current_price, 2)
+        total_market_value += market_value
+
+        try:
+            security_name = get_security_name(security)
+        except Exception:
+            security_name = security
+
+        pos_pct = f"{market_value / total_value * 100:.2f}%" if total_value else ""
+
+        # 简化策略名用于显示
+        if "opt" in sub_strategy:
+            short_name = "五福opt"
+        else:
+            short_name = "五福ETF"
+
+        rows.append([
+            short_name,
+            security,
+            security_name,
+            f"{current_shares}",
+            f"{avg_cost:.3f}",
+            f"{current_price:.3f}",
+            f"{profit_amount:.2f}",
+            profit_ratio_percent,
+            f"{market_value:.2f}",
+            pos_pct
+        ])
+
+    # 添加各子策略汇总行
+    for sub_strategy in g.subportfolio_proportion:
+        sv = g.strategy_data.portfolio[sub_strategy].positions_value
+        if "opt" in sub_strategy:
+            short_name = "五福opt"
+        else:
+            short_name = "五福ETF"
+        if sv > 0:
+            rows.append([short_name, "", "", "", "", "", "", "", f"{sv:.2f}", f"{sv / total_value * 100:.2f}%"])
+
+    rows.append(["总市值", "", "", "", "", "", "", "", f"{total_market_value:.2f}", ""])
+    rows.append(["总资产", "", "", "", "", "", "", "", f"{total_value:.2f}", ""])
+
+    # 计算列宽
+    col_widths = []
+    for i, h in enumerate(headers):
+        maxw = len(h)
+        for r in rows:
+            if i < len(r):
+                maxw = max(maxw, len(str(r[i])))
+        col_widths.append(maxw + 2)
+
+    sep = " | "
+    header_line = sep.join(h.center(col_widths[i]) for i, h in enumerate(headers))
+    line_sep = "-" * len(header_line)
+
+    log.info(f"当前总资产: {total_value}")
+    log.info(line_sep)
+    log.info(header_line)
+    log.info(line_sep)
+    for r in rows:
+        line = sep.join(str(r[i]).ljust(col_widths[i]) for i in range(len(headers)))
+        log.info(line)
+    log.info(line_sep)
+
+# 流动性阈值计算
+# ==================== 五福opt策略函数(基于52opt.py移植) ====================
+
+def wufopt_initialize(context):
+    """五福opt策略初始化(opt2_v4 + H72 + H78a + B型主线)"""
+    # ==================== ETF池(独立定义, 不依赖五福ETF) ====================
+    init_shared_etf_pools()
+    g.wufopt_etf_pool = list(g.fixed_etf_pool)
+    g.wufopt_global_pool = list(g.global_etf_pool)
+
+    # ==================== 全局状态变量 ====================
+    g.wufopt_filtered_fixed_pool = []
+    g.wufopt_filtered_global_pool = []
+    g.wufopt_merged_pool = []
+    g.wufopt_ranked_result = []
+    g.wufopt_target_list = []
+    g.wufopt_cache_date = None
+    g.wufopt_yesterday_close_cache = {}
+    g.wufopt_etf_names_dict = {}
+
+    # ==================== 走弱期状态(独立判断) ====================
+    g.wufopt_is_a_share_weak = False
+    g.wufopt_weak_start_date = None
+    g.wufopt_weak_days_count = 0
+    g.wufopt_weak_period_ma_lookback = 10   # 走弱期MA均线周期(独立于五福ETF)
+    g.wufopt_max_weak_days = 20             # 最大走弱期天数(独立于五福ETF)
+
+    # ==================== 策略核心参数 ====================
+    g.wufopt_holdings_num = 1
+    g.wufopt_defensive_etf = "511880.XSHG"
+    g.wufopt_min_money = 10000
+    g.wufopt_lookback_days = 25
+    g.wufopt_min_score_threshold = 0
+    g.wufopt_max_score_threshold = 5
+    g.wufopt_score_threshold_ratio = 0.9
+
+    # ==================== 过滤参数 ====================
+    g.wufopt_enable_r2_filter = True
+    g.wufopt_r2_threshold = 0.4
+    g.wufopt_enable_ma_filter = True
+    g.wufopt_ma_lookback = 10
+    g.wufopt_ma_threshold = 1.0
+    g.wufopt_enable_volume_check = True
+    g.wufopt_volume_lookback = 5
+    g.wufopt_volume_threshold = 1.8
+    g.wufopt_enable_loss_filter = True
+    g.wufopt_loss = 0.97
+    g.wufopt_enable_premium_filter = False
+    g.wufopt_max_premium_rate = 30
+    g.wufopt_avg_money_threshold = None
+    g.wufopt_global_threshold_divisor = 20000
+
+    # ==================== 止损参数 ====================
+    g.wufopt_use_fixed_stop_loss = True
+    g.wufopt_fixedStopLossThreshold = 0.95
+    g.wufopt_use_pct_stop_loss = False
+    g.wufopt_pct_stop_loss_threshold = 0.95
+
+    # ==================== B型阶梯主线 ====================
+    g.wufopt_enable_super_mainline = True
+    g.wufopt_mainline_score_min = 5.0
+    g.wufopt_mainline_score_max = 20.0
+    g.wufopt_mainline_days = 5
+    g.wufopt_mainline_min_r2 = 0.85
+    g.wufopt_mainline_min_r2_avg = 0.90
+    g.wufopt_mainline_min_volume_avg = 1.8
+    g.wufopt_mainline_min_score_up_days = 4
+    g.wufopt_mainline_min_score_growth = 2.0
+
+    # ==================== B型主线持仓延续 ====================
+    g.wufopt_enable_mainline_retain = True
+    g.wufopt_mainline_retain_min_r2 = 0.85
+
+    # ==================== 震荡市量价背离 ====================
+    g.wufopt_enable_choppy_detection = True
+    g.wufopt_choppy_lookback = 10
+    g.wufopt_choppy_max_ret = 0.010
+    g.wufopt_is_choppy = False
+    g.wufopt_enable_volume_divergence_filter = True
+    g.wufopt_vd_lookback = 5
+    g.wufopt_vd_price_up_threshold = 0.02
+    g.wufopt_vd_vol_down_threshold = -0.10
+
+    # ==================== H72 动态走弱动量窗口 ====================
+    g.wufopt_weak_momentum_lookback = 25
+    g.wufopt_weak_momentum_lookback_base = 25
+    g.wufopt_weak_momentum_lookback_short = 23
+    g.wufopt_enable_dynamic_weak_lookback = True
+    g.wufopt_r2_lookback_for_signal_quality = 25
+    g.wufopt_r2_threshold_for_signal_quality = 0.4
+    g.wufopt_r2_threshold_exit = 0.38
+    g.wufopt_r2_hysteresis_enter_days = 2
+    g.wufopt_r2_hysteresis_exit_days = 2
+    g.wufopt_r2_high_streak = 0
+    g.wufopt_r2_low_streak = 0
+
+    # ==================== H78a 走弱期R²过滤 ====================
+    g.wufopt_enable_weak_r2_filter = True
+
+    # ==================== 回撤监控 ====================
+    g.wufopt_max_portfolio_value = 0
+    g.wufopt_drawdown_threshold = 0.03
+    g.wufopt_drawdown_records = []
+    g.wufopt_timeout_seconds = 1
+
+    # ==================== 定时任务(止损) ====================
+    g.trend_lookback_minutes = 30
+    g.trend_slope_threshold = 0.001
+    if False:
+        run_daily(wufopt_minute_level_stop_loss, time='every_bar')
+        run_daily(wufopt_minute_level_pct_stop_loss, time='every_bar')
+    else:
+        run_daily(wufopt_minute_level_stop_loss, time='09:35')
+        run_daily(wufopt_minute_level_pct_stop_loss, time='09:35')
+
+    log.info(f"""[五福opt策略参数初始化完成]
+=== B型阶梯主线(放宽版) ===
+- 启用: {'是' if g.wufopt_enable_super_mainline else '否'} | score区间({g.wufopt_mainline_score_min},{g.wufopt_mainline_score_max}]
+=== H72 动态走弱动量窗口 ===
+- 基础窗口: {g.wufopt_weak_momentum_lookback_base}日, 短窗口: {g.wufopt_weak_momentum_lookback_short}日
+=== H78a 走弱期R²过滤 ===
+- 启用: {'是' if g.wufopt_enable_weak_r2_filter else '否'} (走弱期MA+R²双过滤)
+=== 震荡量价背离(opt2_v4) ===
+- 震荡检测: {'启用' if g.wufopt_enable_choppy_detection else '禁用'}
+- 量价背离过滤: {'启用' if g.wufopt_enable_volume_divergence_filter else '禁用'}
+=== 持仓数量: {g.wufopt_holdings_num}只 ===
+""")
+
+
+# ==================== 五福opt流水线函数 ====================
+
+def wufopt_morning_routine(context):
+    """五福opt晨间准备流水线"""
+    log.info("[五福opt晨间流水线] 启动...")
+    wufopt_monitor_drawdown(context)
+    wufopt_calculate_etf_threshold(context)
+    wufopt_check_a_share_weak_period(context)
+    if g.wufopt_is_a_share_weak:
+        wufopt_filter_global_pool_by_volume(context)
+        log.info(f"[五福opt走弱期] 过滤后全球池: {len(g.wufopt_filtered_global_pool)}只")
+    else:
+        wufopt_filter_fixed_pool_by_volume(context)
+        wufopt_daily_merge_etf_pools(context)
+        log.info(f"[五福opt正常期] 合并池: {len(g.wufopt_merged_pool)}只")
+    log.info("[五福opt晨间流水线] 执行完毕! ")
+
+
+def wufopt_afternoon_routine(context):
+    """五福opt午后计算流水线(13:10执行): 设置合并池 → 震荡检测 → 动量计算"""
+    log.info("[五福opt午后计算流水线] 启动...")
+    # 设置合并池
+    if g.wufopt_is_a_share_weak:
+        if g.wufopt_filtered_global_pool:
+            g.wufopt_merged_pool = list(set(g.wufopt_filtered_global_pool))
+        else:
+            g.wufopt_merged_pool = list(set(g.wufopt_global_pool))
+        g.wufopt_merged_pool.sort()
+    else:
+        g.wufopt_merged_pool = list(set(g.wufopt_merged_pool))
+        g.wufopt_merged_pool.sort()
+    # 震荡检测
+    wufopt_check_choppy_market(context)
+    # 动量计算
+    wufopt_calculate_and_log_ranked_etfs(context)
+    log.info("[五福opt午后计算流水线] 执行完毕! ")
+
+
+def wufopt_afternoon_sell_routine(context):
+    """五福opt午后卖出流水线(13:24执行)"""
+    log.info("[五福opt午后卖出流水线] 启动...")
+    wufopt_execute_sell_trades(context)
+    log.info("[五福opt午后卖出流水线] 执行完毕! ")
+
+
+def wufopt_afternoon_buy_routine(context):
+    """五福opt午后买入流水线(13:29执行, 含日内趋势判断)"""
+    log.info("[五福opt午后买入流水线] 启动...")
+    # 等待卖单完成
+    start_time = time.time()
+    while not check_all_sell_orders_done():
+        if time.time() - start_time > g.wufopt_timeout_seconds:
+            log.info("[五福opt] 等待卖单超时, 强制退出")
+            break
+        time.sleep(0.5)
+    wufopt_execute_buy_trades(context)
+    log.info("[五福opt午后买入流水线] 执行完毕! ")
+
+
+def wufopt_reset_daily_flags(context):
+    """五福opt收盘后重置当日标志"""
+    g.wufopt_cache_date = None
+    g.wufopt_yesterday_close_cache = {}
+    log.info("[五福opt收盘重置] 缓存重置完成")
+
+
+# ==================== 五福opt走弱期判断 ====================
+
+def wufopt_check_a_share_weak_period(context):
+    """五福opt独立走弱期判断(基于4个指数与MA10的关系)"""
+    today = context.current_dt.date()
+    indexes = {
+        '大盘': '000300.XSHG',
+        '小盘': '399101.XSHE',
+        '创业板': '399006.XSHE',
+        '中证A500': '000510.XSHG'
+    }
+    above_count = 0
+    below_count = 0
+    for name, code in indexes.items():
+        df = get_price(code, end_date=context.previous_date.strftime('%Y-%m-%d'),
+                       count=g.wufopt_weak_period_ma_lookback + 1, frequency='daily', fields=['close'], fq='pre')
+        if df is None or len(df) < g.wufopt_weak_period_ma_lookback:
+            continue
+        current_price = df['close'].iloc[-1]
+        ma_val = df['close'][-g.wufopt_weak_period_ma_lookback:].mean()
+        is_above = current_price > ma_val
+        is_below = current_price < ma_val
+        if is_above:
+            above_count += 1
+        if is_below:
+            below_count += 1
+    weak_condition_met = (below_count >= 3)
+    exit_condition_met = (above_count >= 3)
+    if g.wufopt_is_a_share_weak and g.wufopt_weak_start_date is not None:
+        trade_days = get_trade_days(start_date=g.wufopt_weak_start_date.strftime('%Y-%m-%d'),
+                                    end_date=today.strftime('%Y-%m-%d'))
+        g.wufopt_weak_days_count = len(trade_days)
+    else:
+        g.wufopt_weak_days_count = 0
+    max_days_exceeded = (g.wufopt_weak_days_count >= g.wufopt_max_weak_days)
+    if g.wufopt_is_a_share_weak:
+        if max_days_exceeded or exit_condition_met:
+            g.wufopt_is_a_share_weak = False
+            g.wufopt_weak_start_date = None
+            g.wufopt_weak_days_count = 0
+            log.info(f"[五福opt走弱期] 退出走弱期")
+        elif weak_condition_met:
+            g.wufopt_weak_start_date = today
+            g.wufopt_weak_days_count = 0
+    else:
+        if weak_condition_met:
+            g.wufopt_is_a_share_weak = True
+            g.wufopt_weak_start_date = today
+            g.wufopt_weak_days_count = 0
+            log.info(f"[五福opt走弱期] 进入大A走弱期")
+    # H72: 动态调整走弱期动量窗口
+    if g.wufopt_is_a_share_weak and g.wufopt_enable_dynamic_weak_lookback:
+        wufopt_adjust_weak_momentum_lookback(context)
+    return g.wufopt_is_a_share_weak
+
+
+def wufopt_adjust_weak_momentum_lookback(context):
+    """H72: R²信号质量动态调整走弱期动量窗口"""
+    try:
+        etf_pool = g.wufopt_global_pool
+        if not etf_pool:
+            return
+        lookback_days = g.wufopt_r2_lookback_for_signal_quality
+        end_date = context.previous_date
+        r2_values = []
+        for etf in etf_pool:
+            try:
+                df = get_price(etf, end_date=end_date, count=lookback_days + 1,
+                               frequency="daily", fields=["close"], panel=False)
+                if df is None or df.empty or len(df) < lookback_days + 1:
+                    continue
+                price_series = df["close"].values
+                y = np.log(price_series)
+                x = np.arange(len(y))
+                weights = np.linspace(1, 2, len(y))
+                W = weights ** 2
+                W_sum = np.sum(W)
+                x_bar = np.sum(W * x) / W_sum
+                y_bar = np.sum(W * y) / W_sum
+                dx = x - x_bar
+                dy = y - y_bar
+                variance_x = np.sum(W * dx ** 2)
+                if variance_x == 0:
+                    continue
+                slope = np.sum(W * dx * dy) / variance_x
+                intercept = y_bar - slope * x_bar
+                y_pred = slope * x + intercept
+                ss_res = np.sum(weights * (y - y_pred) ** 2)
+                ss_tot = np.sum(weights * (y - np.mean(y)) ** 2)
+                r_squared = 1 - ss_res / ss_tot if ss_tot else 0
+                r2_values.append(r_squared)
+            except Exception:
+                continue
+        if not r2_values:
+            return
+        pool_r2 = float(np.mean(r2_values))
+        thr_hi = g.wufopt_r2_threshold_for_signal_quality
+        thr_lo = g.wufopt_r2_threshold_exit
+        need_enter = g.wufopt_r2_hysteresis_enter_days
+        need_exit = g.wufopt_r2_hysteresis_exit_days
+
+        if pool_r2 > thr_hi:
+            g.wufopt_r2_high_streak += 1
+            g.wufopt_r2_low_streak = 0
+        elif pool_r2 < thr_lo:
+            g.wufopt_r2_low_streak += 1
+            g.wufopt_r2_high_streak = 0
+        else:
+            g.wufopt_r2_high_streak = 0
+            g.wufopt_r2_low_streak = 0
+
+        old_lookback = g.wufopt_weak_momentum_lookback
+        new_lookback = old_lookback
+        if old_lookback == g.wufopt_weak_momentum_lookback_base and g.wufopt_r2_high_streak >= need_enter:
+            new_lookback = g.wufopt_weak_momentum_lookback_short
+        elif old_lookback == g.wufopt_weak_momentum_lookback_short and g.wufopt_r2_low_streak >= need_exit:
+            new_lookback = g.wufopt_weak_momentum_lookback_base
+        if new_lookback != old_lookback:
+            g.wufopt_weak_momentum_lookback = new_lookback
+            log.info(f"[五福opt H72] 动量窗口 {old_lookback} -> {new_lookback} (pool_r2={pool_r2:.4f})")
+    except Exception as e:
+        log.info(f"[五福opt H72] adjust异常: {e}")
+
+
+# ==================== 五福opt震荡检测 ====================
+
+def wufopt_check_choppy_market(context):
+    """检测4大指数是否处于窄幅震荡(近10日涨跌幅<1.0%)"""
+    if not g.wufopt_enable_choppy_detection:
+        return
+    indexes = ['000300.XSHG', '399101.XSHE', '399006.XSHE', '000510.XSHG']
+    choppy_count = 0
+    for code in indexes:
+        try:
+            df = attribute_history(code, g.wufopt_choppy_lookback + 1, '1d', ['close'], skip_paused=False)
+            if df is None or len(df) < g.wufopt_choppy_lookback + 1:
+                continue
+            ret_10d = float(df['close'].iloc[-1] / df['close'].iloc[0] - 1)
+            if abs(ret_10d) < g.wufopt_choppy_max_ret:
+                choppy_count += 1
+        except Exception:
+            continue
+    g.wufopt_is_choppy = (choppy_count >= 3)
+    log.info(f"[五福opt震荡检测] {choppy_count}/4指数近10日涨跌幅<{g.wufopt_choppy_max_ret:.0%} -> 震荡={g.wufopt_is_choppy}")
+
+
+def wufopt_check_volume_price_divergence(hist_closes, hist_volumes):
+    """检测近5日量价背离: 价涨量缩"""
+    if not g.wufopt_enable_volume_divergence_filter:
+        return True
+    if hist_closes is None or hist_volumes is None:
+        return True
+    if len(hist_closes) < g.wufopt_vd_lookback + 1 or len(hist_volumes) < g.wufopt_vd_lookback + 1:
+        return True
+    try:
+        price_change = float(hist_closes[-1] / hist_closes[-g.wufopt_vd_lookback - 1] - 1)
+        recent_vol = float(np.mean(hist_volumes[-3:]))
+        earlier_vol = float(np.mean(hist_volumes[-g.wufopt_vd_lookback - 1:-3]))
+        if earlier_vol <= 0:
+            return True
+        vol_change = float(recent_vol / earlier_vol - 1)
+        is_divergence = (price_change > g.wufopt_vd_price_up_threshold and vol_change < g.wufopt_vd_vol_down_threshold)
+        return (not is_divergence)
+    except Exception:
+        return True
+
+
+# ==================== 五福opt池更新函数 ====================
+
+def wufopt_calculate_etf_threshold(context):
+    """五福opt全市场ETF流动性阈值"""
+    try:
+        etf_list = get_all_etfs(date=context.current_dt)
+        etf_list = list(set(etf_list))
+        if not etf_list:
+            g.wufopt_avg_money_threshold = 10000000
+            return
+        trade_days = get_trade_days(end_date=context.previous_date.strftime('%Y-%m-%d'), count=3)
+        start_day = trade_days[0]
+        df = get_price_data(etf_list, start_date=start_day, end_date=context.previous_date.strftime('%Y-%m-%d'),
+                            frequency='daily', fields=['money'], fq='pre')
+        if df is None or df.empty:
+            g.wufopt_avg_money_threshold = 10000000
+            return
+        daily_totals = df.groupby('time')['money'].sum()
+        if len(daily_totals) < 3:
+            g.wufopt_avg_money_threshold = 10000000
+            return
+        avg_total_money = daily_totals.mean()
+        threshold = 15000000
+        g.wufopt_avg_money_threshold = threshold
+        log.info(f"[五福opt阈值] 日均总成交额={avg_total_money/1e8:.2f}亿元, 阈值={threshold/1e4:.0f}万元(固定)")
+    except Exception as e:
+        log.warning(f"[五福opt阈值] 异常: {e}")
+        g.wufopt_avg_money_threshold = 10000000
+
+
+def wufopt_filter_global_pool_by_volume(context):
+    """五福opt全球池流动性过滤"""
+    if not g.wufopt_global_pool:
+        g.wufopt_filtered_global_pool = []
+        return
+    dynamic_threshold = g.wufopt_avg_money_threshold
+    end_date = context.previous_date
+    try:
+        price_data = get_price_data(g.wufopt_global_pool, end_date=end_date.strftime('%Y-%m-%d'),
+                                    count=3, frequency='daily', fields=['money'], fq='pre')
+        if price_data is None or price_data.empty:
+            g.wufopt_filtered_global_pool = g.wufopt_global_pool[:]
+            return
+        total_money = price_data.groupby('code')['money'].sum()
+        avg_daily_money = total_money / 3
+        qualified = avg_daily_money[avg_daily_money > dynamic_threshold]
+        g.wufopt_filtered_global_pool = qualified.index.tolist()
+    except Exception as e:
+        log.warning(f"[五福opt全球池过滤] 异常: {e}")
+        g.wufopt_filtered_global_pool = g.wufopt_global_pool[:]
+
+
+def wufopt_filter_fixed_pool_by_volume(context):
+    """五福opt固定池流动性过滤"""
+    if not g.wufopt_etf_pool:
+        g.wufopt_filtered_fixed_pool = []
+        return
+    dynamic_threshold = g.wufopt_avg_money_threshold if g.wufopt_avg_money_threshold else 15000000
+    end_date = context.previous_date
+    try:
+        price_data = get_price_data(g.wufopt_etf_pool, end_date=end_date.strftime('%Y-%m-%d'),
+                                    count=3, frequency='daily', fields=['money'], fq='pre')
+        if price_data is None or price_data.empty:
+            g.wufopt_filtered_fixed_pool = g.wufopt_etf_pool[:]
+            return
+        total_money = price_data.groupby('code')['money'].sum()
+        avg_daily_money = total_money / 3
+        qualified = avg_daily_money[avg_daily_money > dynamic_threshold]
+        g.wufopt_filtered_fixed_pool = qualified.index.tolist()
+    except Exception as e:
+        log.warning(f"[五福opt固定池过滤] 异常: {e}")
+        g.wufopt_filtered_fixed_pool = g.wufopt_etf_pool[:]
+
+
+def wufopt_daily_merge_etf_pools(context):
+    """五福opt合并ETF池"""
+    merged = list(set(g.wufopt_filtered_fixed_pool))
+    merged.sort()
+    g.wufopt_merged_pool = merged
+    log.info(f"[五福opt合并池] {len(merged)}只ETF")
+
+
+# ==================== 五福opt动量计算与选股 ====================
+
+def wufopt_get_series_ending_at(hist_closes, current_price, offset):
+    """offset=0为含当日实时价; offset=1为昨天; offset=2为前天"""
+    hist = np.asarray(hist_closes, dtype=float)
+    if offset == 0:
+        return np.append(hist, float(current_price))
+    cut = offset - 1
+    if cut == 0:
+        return hist
+    if len(hist) <= cut:
+        return None
+    return hist[:-cut]
+
+
+def wufopt_get_historical_volume_ratio(hist_volumes, offset, lookback_days):
+    """offset=1为昨天成交量/此前lookback_days日均量"""
+    try:
+        vols = np.asarray(hist_volumes, dtype=float)
+        idx = len(vols) - offset
+        if idx <= 0 or idx >= len(vols):
+            return None
+        start = idx - lookback_days
+        if start < 0:
+            return None
+        base = vols[start:idx]
+        if len(base) < lookback_days or np.any(base <= 0) or np.any(np.isnan(base)):
+            return None
+        avg = np.mean(base)
+        return vols[idx] / avg if avg > 0 else None
+    except Exception:
+        return None
+
+
+def wufopt_evaluate_super_mainline(hist_closes, hist_volumes, current_price, current_volume_ratio):
+    """B型阶梯主线判断"""
+    if not g.wufopt_enable_super_mainline:
+        return False, {'reason': 'disabled'}
+    days = int(g.wufopt_mainline_days)
+    if hist_closes is None or hist_volumes is None:
+        return False, {'reason': 'no_hist'}
+
+    scores = []
+    r2_values = []
+    volume_ratios = []
+
+    for offset in range(days - 1, -1, -1):
+        series = wufopt_get_series_ending_at(hist_closes, current_price, offset)
+        if series is None or len(series) < int(g.wufopt_lookback_days * 0.8):
+            return False, {'reason': f'series_short@offset{offset}'}
+        score, _, r2 = calculate_momentum_score(series, g.wufopt_lookback_days)
+        if score is None or r2 is None or pd.isna(score) or pd.isna(r2):
+            return False, {'reason': f'score_nan@offset{offset}'}
+        scores.append(score)
+        r2_values.append(r2)
+
+        if offset == 0:
+            volume_ratios.append(current_volume_ratio)
+        else:
+            volume_ratios.append(wufopt_get_historical_volume_ratio(hist_volumes, offset, g.wufopt_volume_lookback))
+
+    # 量比缺失fallback
+    valid_vrs = [float(v) for v in volume_ratios if v is not None and not pd.isna(v)]
+    if len(valid_vrs) < len(volume_ratios):
+        if len(valid_vrs) < 3:
+            return False, {'reason': 'volume_none'}
+        fallback_v = float(np.mean(valid_vrs))
+        volume_ratios = [fallback_v if (v is None or pd.isna(v)) else float(v) for v in volume_ratios]
+
+    current_score = scores[-1]
+    current_r2 = r2_values[-1]
+    r2_avg = float(np.mean(r2_values))
+    volume_avg = float(np.mean(volume_ratios))
+    score_up_days = sum(1 for i in range(1, len(scores)) if scores[i] >= scores[i - 1])
+    start_score = scores[0]
+    score_growth = current_score / start_score if start_score > 0 else (float('inf') if current_score > 0 else 0)
+
+    fails = []
+    if not (g.wufopt_mainline_score_min < current_score <= g.wufopt_mainline_score_max):
+        fails.append('score_range')
+    if current_r2 < g.wufopt_mainline_min_r2:
+        fails.append('r2_cur')
+    if r2_avg < g.wufopt_mainline_min_r2_avg:
+        fails.append('r2_avg')
+    if volume_avg < g.wufopt_mainline_min_volume_avg:
+        fails.append('vol_avg')
+    if score_up_days < g.wufopt_mainline_min_score_up_days:
+        fails.append('score_up')
+    if score_growth < g.wufopt_mainline_min_score_growth:
+        fails.append('score_growth')
+    passed = not fails
+
+    return passed, {
+        'reason': 'pass' if passed else '+'.join(fails),
+        'current_score': current_score, 'current_r2': current_r2,
+        'r2_avg': r2_avg, 'volume_avg': volume_avg,
+        'score_up_days': score_up_days,
+        'score_growth': score_growth,
+    }
+
+
+def wufopt_calculate_all_metrics_for_etf(etf, etf_name, hist_closes, hist_volumes, current_price, today_vol, context):
+    """五福opt单个ETF的所有动量指标(含B型主线/量价背离)"""
+    try:
+        price_series = np.append(hist_closes, current_price)
+        mom_lb = g.wufopt_lookback_days
+        if g.wufopt_is_a_share_weak and g.wufopt_enable_dynamic_weak_lookback:
+            mom_lb = g.wufopt_weak_momentum_lookback
+        if len(price_series) < mom_lb * 0.8:
+            return None
+        momentum_score, annualized_returns, r_squared = calculate_momentum_score(price_series, mom_lb)
+        if momentum_score is None:
+            return None
+        passed_momentum = (g.wufopt_min_score_threshold <= momentum_score <= g.wufopt_max_score_threshold)
+        volume_ratio = get_volume_ratio(hist_volumes, today_vol, context, g.wufopt_volume_lookback)
+
+        passed_loss_filter = True
+        day_ratios = []
+        if len(price_series) >= 4:
+            day1 = price_series[-1] / price_series[-2]
+            day2 = price_series[-2] / price_series[-3]
+            day3 = price_series[-3] / price_series[-4]
+            day_ratios = [day1, day2, day3]
+            if min(day_ratios) < g.wufopt_loss:
+                passed_loss_filter = False
+
+        passed_r2 = r_squared > g.wufopt_r2_threshold
+
+        passed_ma = True
+        ma_value = None
+        if len(price_series) >= g.wufopt_ma_lookback:
+            ma_value = np.mean(price_series[-g.wufopt_ma_lookback:])
+            passed_ma = current_price > ma_value * g.wufopt_ma_threshold
+        else:
+            passed_ma = False
+
+        premium_rate, passed_premium = None, True
+
+        # B型主线
+        passed_mainline, mainline_info = wufopt_evaluate_super_mainline(hist_closes, hist_volumes, current_price, volume_ratio)
+
+        # 量价背离
+        passed_volume_divergence = wufopt_check_volume_price_divergence(hist_closes, hist_volumes)
+
+        return {
+            'etf': etf, 'etf_name': etf_name,
+            'momentum_score': momentum_score,
+            'annualized_returns': annualized_returns,
+            'r_squared': r_squared,
+            'current_price': current_price,
+            'volume_ratio': volume_ratio,
+            'day_ratios': day_ratios,
+            'premium_rate': premium_rate,
+            'passed_momentum': passed_momentum,
+            'passed_r2': passed_r2,
+            'passed_ma': passed_ma,
+            'passed_volume': volume_ratio is not None and volume_ratio < g.wufopt_volume_threshold,
+            'passed_loss': passed_loss_filter,
+            'passed_premium': passed_premium,
+            'ma_value': ma_value,
+            'passed_mainline': passed_mainline,
+            'mainline_info': mainline_info,
+            'passed_volume_divergence': passed_volume_divergence,
+        }
+    except Exception as e:
+        log.debug(f"[五福opt指标计算] {etf} 计算失败: {e}")
+        return None
+
+
+def wufopt_apply_filters(metrics_list):
+    """五福opt过滤器(含H78a走弱期R²双过滤 + 震荡量价背离)"""
+    steps = [
+        ('动量得分', lambda m: m['passed_momentum'], True),
+        ('R²', lambda m: m['passed_r2'],
+         (g.wufopt_enable_r2_filter and not g.wufopt_is_a_share_weak)
+         or (g.wufopt_enable_weak_r2_filter and g.wufopt_is_a_share_weak)),
+        ('均线', lambda m: m['passed_ma'],
+         g.wufopt_enable_ma_filter and g.wufopt_is_a_share_weak),
+        ('成交量', lambda m: m['passed_volume'], g.wufopt_enable_volume_check),
+        ('短期风控', lambda m: m['passed_loss'], g.wufopt_enable_loss_filter),
+        ('溢价率', lambda m: m['passed_premium'], g.wufopt_enable_premium_filter),
+        ('量价背离', lambda m: m.get('passed_volume_divergence', True),
+         g.wufopt_enable_volume_divergence_filter and g.wufopt_is_choppy),
+    ]
+    filtered = metrics_list[:]
+    for name, condition, is_enabled in steps:
+        if is_enabled:
+            filtered = [m for m in filtered if condition(m)]
+    return filtered
+
+
+def wufopt_calculate_and_log_ranked_etfs(context):
+    """五福opt主筛选函数"""
+    if not g.wufopt_merged_pool:
+        g.wufopt_ranked_result = []
+        return
+    all_metrics = []
+    etf_set = list(g.wufopt_merged_pool)
+    end_date = context.previous_date
+    log.info(f"[五福opt动量计算] 合并池{len(etf_set)}只, 走弱={g.wufopt_is_a_share_weak}, 震荡={g.wufopt_is_choppy}")
+    mom_lb = g.wufopt_weak_momentum_lookback if (g.wufopt_is_a_share_weak and g.wufopt_enable_dynamic_weak_lookback) else g.wufopt_lookback_days
+    lookback = max(mom_lb, g.wufopt_volume_lookback, g.wufopt_ma_lookback) + 20
+    current_data = get_etf_current_data(context, etf_set)
+    safe_lookback = lookback + 20
+    hist_df = get_price_data(etf_set, end_date=end_date.strftime('%Y-%m-%d'), count=safe_lookback,
+                             frequency='daily', fields=['close', 'volume'], fq='pre')
+    hist_df = hist_df[hist_df['volume'] > 0]
+    today_vol_df = get_today_history(context, security_list=etf_set, fields=['volume'])
+    if hist_df is None or hist_df.empty:
+        log.warning("[五福opt动量计算] 无法获取历史数据")
+        g.wufopt_ranked_result = []
+        return
+    today_vols = today_vol_df.groupby('code')['volume'].sum() if (today_vol_df is not None and not today_vol_df.empty) else pd.Series(dtype=float)
+    close_pivot = hist_df.pivot(index='time', columns='code', values='close')
+    volume_pivot = hist_df.pivot(index='time', columns='code', values='volume')
+    for etf in etf_set:
+        if current_data[etf]['trade_status'] == 'NO_TRADE':
+            continue
+        if etf not in close_pivot.columns:
+            continue
+        raw_closes = close_pivot[etf].values
+        raw_volumes = volume_pivot[etf].values
+        valid_mask = (~np.isnan(raw_volumes)) & (raw_volumes > 0)
+        hist_closes = raw_closes[valid_mask]
+        hist_volumes = raw_volumes[valid_mask]
+        hist_closes = hist_closes[-lookback:]
+        hist_volumes = hist_volumes[-lookback:]
+        if len(hist_closes) < g.wufopt_lookback_days:
+            continue
+        etf_name = get_security_name(etf)
+        current_price = current_data[etf]['last_px']
+        today_vol = today_vols.get(etf, 0)
+        metrics = wufopt_calculate_all_metrics_for_etf(etf, etf_name, hist_closes, hist_volumes, current_price, today_vol, context)
+        if metrics:
+            if metrics['etf'] in {m['etf'] for m in all_metrics}:
+                continue
+            all_metrics.append(metrics)
+    for item in all_metrics:
+        score = item.get('momentum_score')
+        if pd.isna(score) or (isinstance(score, float) and np.isnan(score)):
+            item['momentum_score'] = float('-inf')
+    all_metrics.sort(key=lambda x: x.get('momentum_score', float('-inf')), reverse=True)
+
+    # 应用过滤
+    filtered_list = wufopt_apply_filters(all_metrics)
+    # B型主线: 允许满足主线条件的ETF绕过max_score_threshold
+    if g.wufopt_enable_super_mainline:
+        normal_codes = {m['etf'] for m in filtered_list}
+        mainline_list = [
+            m for m in all_metrics
+            if m.get('passed_mainline')
+            and m['etf'] not in normal_codes
+            and (not g.wufopt_enable_loss_filter or m['passed_loss'])
+            and (not g.wufopt_enable_premium_filter or m['passed_premium'])
+            and (not (g.wufopt_enable_ma_filter and g.wufopt_is_a_share_weak) or m['passed_ma'])
+        ]
+        filtered_list = filtered_list + mainline_list
+
+    # B型主线持仓延续
+    if g.wufopt_enable_mainline_retain:
+        held_codes = {s for s, p in g.strategy_data.portfolio['五福opt'].positions.items() if p.amount > 0}
+        already_codes = {m['etf'] for m in filtered_list}
+        for m in all_metrics:
+            if m['etf'] not in held_codes or m['etf'] in already_codes:
+                continue
+            score_val = m.get('momentum_score', 0)
+            if score_val is None or pd.isna(score_val) or score_val <= g.wufopt_mainline_score_max:
+                continue
+            r2_val = m.get('r_squared')
+            if r2_val is None or pd.isna(r2_val) or r2_val < g.wufopt_mainline_retain_min_r2:
+                continue
+            if g.wufopt_enable_loss_filter and not m['passed_loss']:
+                continue
+            if g.wufopt_enable_ma_filter and g.wufopt_is_a_share_weak and not m['passed_ma']:
+                continue
+            m['mainline_retained'] = True
+            filtered_list.append(m)
+
+    filtered_list.sort(key=lambda x: x.get('momentum_score', float('-inf')), reverse=True)
+    top_10 = filtered_list[:10]
+    if not top_10:
+        log.info("[五福opt] 无符合条件的ETF")
+        g.wufopt_ranked_result = []
+        return
+
+    # 构建候选池
+    score_key = 'momentum_score'
+    if len(top_10) >= g.wufopt_holdings_num:
+        reference_score = top_10[g.wufopt_holdings_num - 1].get(score_key, float('-inf'))
+        ratio = g.wufopt_score_threshold_ratio if not g.wufopt_is_a_share_weak else 1.0
+        score_threshold = reference_score * ratio
+        candidate_pool = [item for item in top_10 if item.get(score_key, float('-inf')) >= score_threshold]
+    else:
+        candidate_pool = top_10[:]
+
+    # 结合持仓调整
+    current_holdings = [s for s, p in g.strategy_data.portfolio['五福opt'].positions.items() if p.amount > 0]
+    candidate_dict = {item['etf']: item for item in candidate_pool}
+    retained = [candidate_dict[etf] for etf in current_holdings if etf in candidate_dict]
+    if len(retained) >= g.wufopt_holdings_num:
+        retained_sorted = sorted(retained, key=lambda x: x.get(score_key, float('-inf')), reverse=True)
+        final_result = retained_sorted[:g.wufopt_holdings_num]
+    else:
+        need = g.wufopt_holdings_num - len(retained)
+        remaining_pool = [item for item in candidate_pool if item['etf'] not in {r['etf'] for r in retained}]
+        additional = remaining_pool[:need]
+        final_result = retained + additional
+
+    for i, item in enumerate(final_result):
+        tag = " [主线延续]" if item.get('mainline_retained') else (" [B型主线]" if item.get('passed_mainline') else "")
+        log.info(f"[五福opt目标{i+1}] {item['etf_name']}({item['etf']}) 得分:{item.get(score_key, 0):.4f}{tag}")
+    g.wufopt_ranked_result = final_result
+
+
+# ==================== 五福opt交易执行 ====================
+
+def wufopt_execute_sell_trades(context):
+    """五福opt卖出交易"""
+    log.info("========== [五福opt] 卖出操作开始 ==========")
+    ranked_etfs = g.wufopt_ranked_result
+    target_etfs = []
+    if ranked_etfs:
+        for metrics in ranked_etfs[:g.wufopt_holdings_num]:
+            target_etfs.append(metrics['etf'])
+            log.info(f"[五福opt] 确定目标: {metrics['etf']} {metrics['etf_name']}")
+    else:
+        if wufopt_check_defensive_etf_available(context):
+            target_etfs = [g.wufopt_defensive_etf]
+        else:
+            target_etfs = []
+    g.wufopt_target_list = target_etfs
+    current_positions = [s for s in g.strategy_data.portfolio['五福opt'].positions.keys()
+                         if g.strategy_data.portfolio['五福opt'].positions[s].amount > 0]
+    target_set = set(target_etfs)
+    sell_count = 0
+    for security in current_positions:
+        position = g.strategy_data.portfolio['五福opt'].positions[security]
+        if position.amount > 0 and security not in target_set:
+            security_name = get_security_name(security)
+            success = wufopt_smart_order_target_value(security, 0, context)
+            if success:
+                sell_count += 1
+                log.info(f"[五福opt] 已卖出: {security} {security_name}")
+    log.info(f"[五福opt] 共卖出{sell_count}只ETF")
+    log.info("========== [五福opt] 卖出操作完成 ==========")
+
+
+def wufopt_execute_buy_trades(context):
+    """五福opt买入交易(含日内趋势判断)"""
+    log.info("========== [五福opt] 买入操作开始 ==========")
+    target_etfs = g.wufopt_target_list
+    if not target_etfs:
+        log.info("[五福opt] 无目标ETF, 保持空仓")
+        log.info("========== [五福opt] 买入操作完成 ==========")
+        return
+    current_positions = set([s for s in g.strategy_data.portfolio['五福opt'].positions.keys()
+                             if g.strategy_data.portfolio['五福opt'].positions[s].amount > 0])
+    etfs_to_buy = [etf for etf in target_etfs if etf not in current_positions]
+    actual_holding_count = len(current_positions)
+    max_buy_count = max(0, g.wufopt_holdings_num - actual_holding_count)
+    num_etfs_to_buy = min(len(etfs_to_buy), max_buy_count)
+    if num_etfs_to_buy <= 0:
+        log.info(f"[五福opt] 持仓{actual_holding_count}已达标, 无需买入")
+        log.info("========== [五福opt] 买入操作完成 ==========")
+        return
+    etfs_to_buy = etfs_to_buy[:num_etfs_to_buy]
+    log.info(f"[五福opt] 当前持仓:{actual_holding_count}只, 计划买入:{num_etfs_to_buy}只")
+    # ==================== 日内趋势择时 ====================
+    etfs_to_buy_now = []
+    etfs_pending = []
+    for etf in etfs_to_buy:
+        is_uptrend = check_intraday_trend(etf, context)
+        etf_name = get_security_name(etf)
+        if is_uptrend:
+            etfs_to_buy_now.append(etf)
+            log.info(f"  📈 [五福opt] {etf} {etf_name}: 趋势上涨, 立即买入")
+        else:
+            etfs_pending.append(etf)
+            log.info(f"  📉 [五福opt] {etf} {etf_name}: 趋势下跌, 等待复检")
+    g.pending_buy_dict['五福opt'] = list(etfs_pending)
+    total_count = len(etfs_to_buy_now) + len(etfs_pending)
+    for i, etf in enumerate(etfs_to_buy_now):
+        update_strategy_portfolio(context)
+        strategy_value = context.portfolio.total_value * g.subportfolio_proportion['五福opt']
+        position_value = g.strategy_data.portfolio['五福opt'].positions_value
+        available_cash = min(g.strategy_data.cash, max(0, strategy_value - position_value))
+        if available_cash < g.wufopt_min_money:
+            log.info(f"[五福opt] 可用现金{available_cash:.2f}不足, 停止买入")
+            break
+        remaining_to_buy = total_count - i
+        target_value_for_this_etf = available_cash / remaining_to_buy
+        if target_value_for_this_etf < g.wufopt_min_money and available_cash >= g.wufopt_min_money:
+            target_value_for_this_etf = available_cash
+        success = wufopt_smart_order_target_value(etf, target_value_for_this_etf, context)
+        if success:
+            log.info(f"[五福opt] {etf} 下单成功")
+        else:
+            log.info(f"[五福opt] {etf} 下单失败")
+    if etfs_pending:
+        log.info(f"⏳ [五福opt] 等待趋势确认的ETF: {etfs_pending}")
+    log.info("========== [五福opt] 买入操作完成 ==========")
+
+
+def wufopt_smart_order_target_value(security, target_value, context):
+    """五福opt智能下单"""
+    current_data = get_etf_current_data(context, [security])
+    security_name = get_security_name(security)
+    if current_data[security]['trade_status'] == 'NO_TRADE':
+        log.info(f"[五福opt] {security} {security_name}: 停牌, 跳过")
+        return False
+    if current_data[security]['last_px'] >= current_data[security]['up_px']:
+        log.info(f"[五福opt] {security} {security_name}: 涨停, 跳过")
+        return False
+    if current_data[security]['last_px'] <= current_data[security]['down_px']:
+        log.info(f"[五福opt] {security} {security_name}: 跌停, 跳过")
+        return False
+    current_price = current_data[security]['last_px']
+    if current_price == 0:
+        return False
+    target_amount = int(target_value / current_price)
+    target_amount = (target_amount // 100) * 100
+    if target_amount <= 0 and target_value > 0:
+        target_amount = 100
+    current_position = g.strategy_data.portfolio['五福opt'].positions.get(security, None)
+    current_amount = current_position.amount if current_position else 0
+    amount_diff = target_amount - current_amount
+    trade_value = abs(amount_diff) * current_price
+    if 0 < trade_value < g.wufopt_min_money:
+        log.info(f"[五福opt] {security} {security_name}: 交易金额{trade_value:.2f}小于最小{g.wufopt_min_money}")
+        return False
+    if amount_diff < 0:
+        closeable_amount = current_position.enable_amount if current_position else 0
+        if closeable_amount == 0:
+            log.info(f"[五福opt] {security} {security_name}: T+1不可卖")
+            return False
+        amount_diff = -min(abs(amount_diff), closeable_amount)
+    if amount_diff != 0:
+        order_result = _order(context, security, amount_diff, sub_strategy='五福opt')
+        if order_result:
+            if amount_diff > 0:
+                log.info(f"[五福opt] 买入{security} {security_name}, 数量:{amount_diff}, 价格:{current_price:.3f}")
+            else:
+                log.info(f"[五福opt] 卖出{security} {security_name}, 数量:{abs(amount_diff)}, 价格:{current_price:.3f}")
+            return True
+        else:
+            log.warning(f"[五福opt] 下单失败: {security} {security_name}")
+            return False
+    return False
+
+
+# ==================== 五福opt止损函数 ====================
+
+def wufopt_minute_level_stop_loss(context):
+    """五福opt分钟级固定比例止损"""
+    if not g.wufopt_use_fixed_stop_loss:
+        return
+    current_time = context.current_dt.strftime('%H:%M')
+    if not (('09:25' < current_time < '11:30') or ('13:00' < current_time < '14:57')):
+        return
+    hold_list = [s for s in g.strategy_data.portfolio['五福opt'].positions.keys()
+                 if g.strategy_data.portfolio['五福opt'].positions[s].amount > 0]
+    if not hold_list:
+        return
+    current_data = get_etf_current_data(context, hold_list)
+    for security in hold_list:
+        position = g.strategy_data.portfolio['五福opt'].positions[security]
+        if position.amount <= 0:
+            continue
+        current_price = current_data[security]['last_px']
+        if current_price <= 0:
+            continue
+        cost_price = position.cost_basis
+        if cost_price <= 0:
+            continue
+        if current_price <= cost_price * g.wufopt_fixedStopLossThreshold:
+            security_name = get_security_name(security)
+            loss_percent = (current_price / cost_price - 1) * 100
+            log.info(f"[五福opt固定止损] {security} {security_name} 亏损:{loss_percent:.2f}%")
+            wufopt_smart_order_target_value(security, 0, context)
+
+
+def wufopt_minute_level_pct_stop_loss(context):
+    """五福opt分钟级当日跌幅止损"""
+    if not g.wufopt_use_pct_stop_loss:
+        return
+    current_time = context.current_dt.strftime('%H:%M')
+    if not (('09:25' < current_time < '11:30') or ('13:00' < current_time < '14:57')):
+        return
+    current_date = context.current_dt.date()
+    if g.wufopt_cache_date != current_date:
+        g.wufopt_yesterday_close_cache = {}
+        g.wufopt_cache_date = current_date
+    hold_list = [s for s in g.strategy_data.portfolio['五福opt'].positions.keys()
+                 if g.strategy_data.portfolio['五福opt'].positions[s].amount > 0]
+    if not hold_list:
+        return
+    current_data = get_etf_current_data(context, hold_list)
+    for security in hold_list:
+        position = g.strategy_data.portfolio['五福opt'].positions[security]
+        if position.amount <= 0:
+            continue
+        yesterday_close = g.wufopt_yesterday_close_cache.get(security)
+        if yesterday_close is None:
+            try:
+                close_series = attribute_history(security, 1, '1d', ['close'], skip_paused=False)
+                if close_series is None or close_series.empty:
+                    continue
+                yesterday_close = close_series['close'].iloc[-1]
+                if yesterday_close <= 0:
+                    continue
+                g.wufopt_yesterday_close_cache[security] = yesterday_close
+            except Exception:
+                continue
+        current_price = current_data[security]['last_px']
+        if current_price <= 0:
+            continue
+        stop_price = yesterday_close * g.wufopt_pct_stop_loss_threshold
+        if current_price <= stop_price:
+            security_name = get_security_name(security)
+            daily_loss = (current_price / yesterday_close - 1) * 100
+            log.info(f"[五福opt跌幅止损] {security} {security_name} 当日跌幅:{daily_loss:.2f}%")
+            wufopt_smart_order_target_value(security, 0, context)
+
+
+# ==================== 五福opt辅助函数 ====================
+
+def wufopt_check_defensive_etf_available(context):
+    """检查五福opt防御性ETF是否可交易"""
+    defensive_etf = g.wufopt_defensive_etf
+    current_data = get_etf_current_data(context, [defensive_etf])
+    if current_data[defensive_etf]['trade_status'] == 'NO_TRADE':
+        return False
+    if current_data[defensive_etf]['last_px'] >= current_data[defensive_etf]['up_px']:
+        return False
+    if current_data[defensive_etf]['last_px'] <= current_data[defensive_etf]['down_px']:
+        return False
+    return True
+
+
+def wufopt_monitor_drawdown(context):
+    """五福opt回撤监控"""
+    try:
+        update_strategy_portfolio(context)
+        current_value = context.portfolio.total_value
+        wufopt_value = current_value * g.subportfolio_proportion.get('五福opt', 0)
+        if wufopt_value > g.wufopt_max_portfolio_value:
+            g.wufopt_max_portfolio_value = wufopt_value
+        if g.wufopt_max_portfolio_value > 0:
+            current_dd = (g.wufopt_max_portfolio_value - wufopt_value) / g.wufopt_max_portfolio_value
+            if current_dd >= g.wufopt_drawdown_threshold:
+                positions_info = []
+                for security in g.strategy_data.portfolio['五福opt'].positions:
+                    position = g.strategy_data.portfolio['五福opt'].positions[security]
+                    if position.amount > 0:
+                        security_name = get_security_name(security)
+                        positions_info.append(f"{security_name}:{position.amount}股")
+                log.info(f"[五福opt回撤预警] 回撤{current_dd:.2%}, 净值:{wufopt_value:,.0f}")
+                log.info(f"持仓: {', '.join(positions_info) if positions_info else '空仓'}")
+    except Exception as e:
+        log.error(f"[五福opt回撤监控] 异常: {e}")
+
+
