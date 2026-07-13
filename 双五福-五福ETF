@@ -68,10 +68,10 @@ def init_shared_etf_pools():
         '513500.XSHG',  # (标普500)
         '159502.XSHE',  # (标普生物科技ETF嘉实)
         '513400.XSHG',  # (道琼斯)
-        # '513030.XSHG',  # (德国ETF)
+        '513030.XSHG',  # (德国ETF)
         '513290.XSHG',  # (纳指生物)
-        # '520830.XSHG',  # (沙特ETF)
-        # '159529.XSHE',  # (标普消费ETF景顺)
+        '520830.XSHG',  # (沙特ETF)
+        '159529.XSHE',  # (标普消费ETF景顺)
     ]
     # 中国ETF池(含港股、指数、行业ETF)
     g.china_etf_pool = [
